@@ -2127,4 +2127,33 @@ fn kv_cache_append_prefill_and_decode() {
     free(id_cache);
 }
 
+#[test]
+fn bounded_chunked_and_consecutive_uploads_match_exact_readback() {
+    let Some(_gpu) = gpu() else { return };
+
+    // 1. Single 48 MiB tensor (> 16 MiB SINGLE_SHOT_UPLOAD) exercises 3x 16 MiB chunked upload + tail drain.
+    let big_elems = (48 << 20) / 4;
+    let big_host: Vec<f32> = (0..big_elems).map(|i| ((i % 251) as f32) * 0.125 - 4.0).collect();
+    let big_id = upload(&big_host);
+    let big_got = download(big_id, big_elems);
+    assert_eq!(big_got, big_host, "48 MiB chunked upload readback mismatch");
+    free(big_id);
+
+    // 2. 12 consecutive 8 MiB single-shot uploads (96 MiB total) trigger pending_upload_bytes >= 32 MiB drains.
+    let chunk_elems = (8 << 20) / 4;
+    let mut ids = Vec::with_capacity(12);
+    for t in 0..12usize {
+        let host: Vec<f32> = (0..chunk_elems)
+            .map(|i| ((i + t * 17) % 127) as f32 * 0.25 + (t as f32))
+            .collect();
+        let id = upload(&host);
+        ids.push((id, host));
+    }
+    for (t, (id, expected)) in ids.into_iter().enumerate() {
+        let got = download(id, chunk_elems);
+        assert_eq!(got, expected, "8 MiB consecutive upload #{t} readback mismatch");
+        free(id);
+    }
+}
+
 

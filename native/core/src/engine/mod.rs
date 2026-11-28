@@ -63,12 +63,12 @@ async fn init_engine() -> Result<GpuEngine, String> {
     let backends = adapter::requested_backends();
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
         backends,
-        // D3D12 and Vulkan report their OS memory budget; without a threshold,
-        // WDDM silently pages VRAM to system memory instead of failing. At 90%
-        // buffer creation reports OutOfMemory, which the tiered manager traps
-        // with an error scope and answers by evicting.
+        // D3D12 reports its OS memory budget; without a threshold, WDDM silently
+        // pages VRAM to system memory instead of failing. On Linux Vulkan, the
+        // driver returns real VK_ERROR_OUT_OF_DEVICE_MEMORY and a 90% synthetic
+        // cap would prematurely fail allocations on small 246 MiB BAR1 heaps.
         memory_budget_thresholds: wgpu::MemoryBudgetThresholds {
-            for_resource_creation: Some(90),
+            for_resource_creation: if cfg!(target_os = "windows") { Some(90) } else { None },
             for_device_loss: None,
         },
         ..wgpu::InstanceDescriptor::new_without_display_handle()
@@ -87,6 +87,11 @@ async fn init_engine() -> Result<GpuEngine, String> {
             label: Some("HC4J Device"),
             required_features,
             required_limits: limits.clone(),
+            memory_hints: if cfg!(target_os = "linux") {
+                wgpu::MemoryHints::MemoryUsage
+            } else {
+                wgpu::MemoryHints::Performance
+            },
             ..Default::default()
         })
         .await

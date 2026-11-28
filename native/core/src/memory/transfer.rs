@@ -16,18 +16,19 @@ use crate::engine::{ErrorTrap, GPU_WAIT_TIMEOUT, GpuEngine};
 
 use super::spill;
 
-/// Size of one staging slot and of one upload chunk. 32 MiB keeps the PCIe
-/// link saturated while keeping staging memory small (2 slots = 64 MiB,
-/// allocated in system memory on discrete GPUs).
+/// Size of one readback staging slot. 32 MiB keeps the PCIe link saturated
+/// while keeping staging memory small (2 slots = 64 MiB, allocated in system
+/// memory on discrete GPUs).
 pub const TRANSFER_CHUNK: u64 = 32 << 20;
 const RING_SLOTS: usize = 2;
-const UPLOAD_INFLIGHT: usize = 2;
+/// Bounded upload chunk & inflight window (<= 32 MiB staged in BAR1 at once)
+/// so discrete GPUs with small 246 MiB BAR1 heaps never OOM on large tensors.
+const UPLOAD_CHUNK: u64 = 16 << 20;
+const UPLOAD_INFLIGHT: usize = 1;
 /// In-memory uploads up to this size use one `write_buffer` with no explicit
-/// submit: the copy rides along with the next dispatch. Chunking such sizes
-/// measured ~35% slower on 40 MiB tensors (a submit per chunk) and buys
-/// nothing; it only matters once wgpu's full-size transient staging copy
-/// would itself strain host memory.
-const SINGLE_SHOT_UPLOAD: u64 = 256 << 20;
+/// submit; cumulative unsubmitted uploads are still drained every 32 MiB by
+/// `CommandStream::write_buffer_staged`.
+const SINGLE_SHOT_UPLOAD: u64 = 16 << 20;
 
 struct PendingRead {
     len: u64,
@@ -180,14 +181,18 @@ pub fn upload(engine: &GpuEngine, dst: &wgpu::Buffer, dst_offset: u64, len: u64,
         }
         if len <= SINGLE_SHOT_UPLOAD {
             let trap = ErrorTrap::push(&engine.device);
-            engine.stream.write_buffer(dst, dst_offset, &bytes[..len as usize]);
-            return trap.finish();
+            let drain_sub = engine.stream.write_buffer_staged(dst, dst_offset, &bytes[..len as usize]);
+            trap.finish()?;
+            if let Some(sub) = drain_sub {
+                engine.wait_for(sub)?;
+            }
+            return Ok(());
         }
     }
 
     let mut file_chunk: Vec<u8> = Vec::new();
     if matches!(source, UploadSource::File(_)) {
-        let want = TRANSFER_CHUNK.min(len) as usize;
+        let want = UPLOAD_CHUNK.min(len) as usize;
         file_chunk.try_reserve_exact(want).map_err(|_| Hc4jError::OutOfMemory)?;
         file_chunk.resize(want, 0);
     }
@@ -195,7 +200,7 @@ pub fn upload(engine: &GpuEngine, dst: &wgpu::Buffer, dst_offset: u64, len: u64,
     let mut inflight: VecDeque<wgpu::SubmissionIndex> = VecDeque::with_capacity(UPLOAD_INFLIGHT + 1);
     let mut offset = 0u64;
     while offset < len {
-        let this_len = TRANSFER_CHUNK.min(len - offset);
+        let this_len = UPLOAD_CHUNK.min(len - offset);
         let data: &[u8] = match &source {
             UploadSource::Bytes(bytes) => &bytes[offset as usize..(offset + this_len) as usize],
             UploadSource::File(file) => {
@@ -205,10 +210,10 @@ pub fn upload(engine: &GpuEngine, dst: &wgpu::Buffer, dst_offset: u64, len: u64,
             }
         };
         let trap = ErrorTrap::push(&engine.device);
-        engine.stream.write_buffer(dst, dst_offset + offset, data);
+        let drain_sub = engine.stream.write_buffer_staged(dst, dst_offset + offset, data);
         // Flush this chunk now so wgpu can recycle its staging copy once the
-        // GPU consumes it, instead of accumulating the whole tensor.
-        let submission = engine.stream.submit_empty();
+        // GPU consumes it, instead of accumulating the whole tensor in BAR1.
+        let submission = drain_sub.unwrap_or_else(|| engine.stream.submit_empty());
         trap.finish()?;
         inflight.push_back(submission);
         if inflight.len() > UPLOAD_INFLIGHT
@@ -217,6 +222,9 @@ pub fn upload(engine: &GpuEngine, dst: &wgpu::Buffer, dst_offset: u64, len: u64,
             engine.wait_for(oldest)?;
         }
         offset += this_len;
+    }
+    while let Some(sub) = inflight.pop_front() {
+        engine.wait_for(sub)?;
     }
     Ok(())
 }

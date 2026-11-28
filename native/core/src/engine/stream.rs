@@ -34,6 +34,10 @@ use crate::engine::{GPU_WAIT_TIMEOUT, lock_or_recover};
 /// A batch is submitted early once it holds this many passes, bounding both
 /// latency and the resources the open encoder keeps alive.
 pub const MAX_BATCH_PASSES: u32 = 256;
+/// Maximum cumulative unsubmitted `queue.write_buffer` staging bytes before
+/// forcing a submission + wait so 246 MiB BAR1 heaps on discrete Linux GPUs
+/// never overflow across back-to-back tensor uploads.
+pub const MAX_PENDING_UPLOAD_BYTES: u64 = 32 << 20;
 /// Uniform slot size: the WebGPU maximum `min_uniform_buffer_offset_alignment`.
 pub const UNIFORM_SLOT: u64 = 256;
 pub const UNIFORM_SLOTS: u32 = 256;
@@ -64,6 +68,7 @@ struct StreamState {
     batch_ops_total: u32,
     submitted_epoch: u64,
     pending_clears: Vec<PendingClear>,
+    pending_upload_bytes: u64,
     uniform_ring: Option<wgpu::Buffer>,
     /// First slot of the current upload window and the bytes staged for it.
     window_start: u32,
@@ -248,6 +253,7 @@ impl CommandStream {
         }
         let index = self.queue.submit(Some(encoder.finish()));
         state.recorded = 0;
+        state.pending_upload_bytes = 0;
         // Every window restarts at slot 0: rewriting a slot is safe once the
         // submission that read it is queued, because the new data lands at
         // the start of a *later* submission. So any batch of up to
@@ -384,16 +390,41 @@ impl CommandStream {
             return index;
         }
         let index = self.queue.submit(None);
+        state.pending_upload_bytes = 0;
         self.register_epoch(&mut state);
         index
     }
 
     /// `queue.write_buffer` ordered after all previously recorded work.
-    pub fn write_buffer(&self, buffer: &wgpu::Buffer, offset: u64, data: &[u8]) {
+    ///
+    /// If cumulative unsubmitted upload bytes reach [`MAX_PENDING_UPLOAD_BYTES`],
+    /// submits immediately and returns the `SubmissionIndex` after releasing
+    /// `self.state` so the caller can wait without holding the stream lock.
+    pub fn write_buffer_staged(&self, buffer: &wgpu::Buffer, offset: u64, data: &[u8]) -> Option<wgpu::SubmissionIndex> {
         let mut state = lock_or_recover(&self.state);
         self.flush_locked(&mut state);
         self.queue.write_buffer(buffer, offset, data);
-        self.counters.host_to_device_bytes.fetch_add(data.len() as u64, Ordering::Relaxed);
+        let len = data.len() as u64;
+        self.counters.host_to_device_bytes.fetch_add(len, Ordering::Relaxed);
+        state.pending_upload_bytes = state.pending_upload_bytes.saturating_add(len);
+        if state.pending_upload_bytes >= MAX_PENDING_UPLOAD_BYTES {
+            let index = self.queue.submit(None);
+            state.pending_upload_bytes = 0;
+            self.register_epoch(&mut state);
+            Some(index)
+        } else {
+            None
+        }
+    }
+
+    /// `queue.write_buffer` ordered after all previously recorded work.
+    pub fn write_buffer(&self, buffer: &wgpu::Buffer, offset: u64, data: &[u8]) {
+        if let Some(sub) = self.write_buffer_staged(buffer, offset, data) {
+            let _ = self.device.poll(wgpu::PollType::Wait {
+                submission_index: Some(sub),
+                timeout: Some(GPU_WAIT_TIMEOUT),
+            });
+        }
     }
 
     /// Records bytes handed back to the host by the readback ring.
