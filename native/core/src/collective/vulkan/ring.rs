@@ -13,34 +13,34 @@ use crate::engine::error::{Hc4jError, Hc4jResult};
 pub(crate) use crate::collective::planner::chunk_range;
 
 #[inline]
-fn default_slice_count(max_chunk_bytes: vk::DeviceSize, dual_queue: bool) -> usize {
+fn default_slice_count(max_chunk_bytes: vk::DeviceSize) -> usize {
     const MIB: vk::DeviceSize = 1024 * 1024;
-    if max_chunk_bytes < MIB {
-        if dual_queue { 2 } else { 1 }
+    if max_chunk_bytes < 2 * MIB {
+        1
     } else if max_chunk_bytes < 4 * MIB {
-        4
+        2
     } else if max_chunk_bytes < 16 * MIB {
-        8
+        4
     } else {
-        16
+        8
     }
 }
 
 #[inline]
-fn sub_slice_count(max_chunk_bytes: vk::DeviceSize, max_chunk_len: usize, dual_queue: bool) -> usize {
+fn sub_slice_count(max_chunk_bytes: vk::DeviceSize, max_chunk_len: usize) -> usize {
     let raw = std::env::var("HC4J_COLLECTIVE_SLICES")
         .ok()
         .and_then(|v| v.trim().parse::<usize>().ok())
         .filter(|&n| n >= 1)
         .map(|n| n.clamp(1, 32))
-        .unwrap_or_else(|| default_slice_count(max_chunk_bytes, dual_queue));
+        .unwrap_or_else(|| default_slice_count(max_chunk_bytes));
     raw.min(max_chunk_len.max(1))
 }
 
 #[inline]
 fn direct_reduce_enabled() -> bool {
-    !std::env::var("HC4J_COLLECTIVE_DIRECT_REDUCE")
-        .is_ok_and(|v| v == "0" || v.eq_ignore_ascii_case("false"))
+    std::env::var("HC4J_COLLECTIVE_DIRECT_REDUCE")
+        .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
 }
 
 fn drain_ranks_idle(nodes: &[GpuNode], order: &[usize]) {
@@ -332,8 +332,7 @@ pub(crate) fn ring_allreduce_ordered(
 
     let max_chunk_len = (total_elements / k_len) + usize::from(!total_elements.is_multiple_of(k_len));
     let max_chunk_bytes = (max_chunk_len * 4) as vk::DeviceSize;
-    let dual_queue = order.iter().all(|&r| nodes[r].has_dual_queue());
-    let num_slices = sub_slice_count(max_chunk_bytes, max_chunk_len, dual_queue);
+    let num_slices = sub_slice_count(max_chunk_bytes, max_chunk_len);
     let max_slice_len = (max_chunk_len / num_slices) + usize::from(!max_chunk_len.is_multiple_of(num_slices));
     let max_slice_bytes = (max_slice_len * 4) as vk::DeviceSize;
     let direct_reduce = direct_reduce_enabled();
@@ -406,8 +405,7 @@ fn transfer_edge_persistent(
         return Ok(());
     }
     let total_bytes = (total_elements * 4) as vk::DeviceSize;
-    let dual_queue = nodes[src_rank].has_dual_queue() && nodes[dst_rank].has_dual_queue();
-    let num_slices = sub_slice_count(total_bytes, total_elements, dual_queue);
+    let num_slices = sub_slice_count(total_bytes, total_elements);
     let max_slice_len = (total_elements / num_slices) + usize::from(!total_elements.is_multiple_of(num_slices));
     let max_slice_bytes = (max_slice_len * 4) as vk::DeviceSize;
     let direct_reduce = direct_reduce_enabled();
@@ -747,20 +745,20 @@ mod tests {
         unsafe { std::env::remove_var("HC4J_COLLECTIVE_SLICES") };
 
         const MIB: vk::DeviceSize = 1024 * 1024;
-        assert_eq!(sub_slice_count(512 * 1024, 131_072, false), 1);
-        assert_eq!(sub_slice_count(512 * 1024, 131_072, true), 2);
-        assert_eq!(sub_slice_count(2 * MIB, 524_288, true), 4);
-        assert_eq!(sub_slice_count(8 * MIB, 2_097_152, true), 8);
-        assert_eq!(sub_slice_count(32 * MIB, 8_388_608, true), 16);
+        assert_eq!(sub_slice_count(512 * 1024, 131_072), 1);
+        assert_eq!(sub_slice_count(MIB, 262_144), 1);
+        assert_eq!(sub_slice_count(2 * MIB, 524_288), 2);
+        assert_eq!(sub_slice_count(8 * MIB, 2_097_152), 4);
+        assert_eq!(sub_slice_count(32 * MIB, 8_388_608), 8);
         // Clamped by max_chunk_len for tiny prime lengths
-        assert_eq!(sub_slice_count(4, 1, true), 1);
+        assert_eq!(sub_slice_count(4, 1), 1);
 
         // Env override clamped to 1..=32 and max_chunk_len
         unsafe { std::env::set_var("HC4J_COLLECTIVE_SLICES", "64") };
-        assert_eq!(sub_slice_count(32 * MIB, 8_388_608, true), 32);
-        assert_eq!(sub_slice_count(12, 3, true), 3);
+        assert_eq!(sub_slice_count(32 * MIB, 8_388_608), 32);
+        assert_eq!(sub_slice_count(12, 3), 3);
 
         unsafe { std::env::set_var("HC4J_COLLECTIVE_SLICES", "1") };
-        assert_eq!(sub_slice_count(32 * MIB, 8_388_608, true), 1);
+        assert_eq!(sub_slice_count(32 * MIB, 8_388_608), 1);
     }
 }

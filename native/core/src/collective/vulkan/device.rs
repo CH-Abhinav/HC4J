@@ -120,6 +120,7 @@ pub(crate) fn same_driver_identity(a: &GpuNode, b: &GpuNode) -> bool {
 }
 
 impl GpuNode {
+    #[allow(dead_code)]
     #[inline]
     pub fn has_dual_queue(&self) -> bool {
         self.send_queue != self.queue
