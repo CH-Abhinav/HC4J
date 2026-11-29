@@ -3,7 +3,12 @@ name = "hc4x-cli"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+authors.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
 description = "Standalone zero-CUDA CLI, OpenAI server, and hardware benchmark tool for hc4x"
 
 [[bin]]
@@ -11,5 +16,5 @@ name = "hc4x"
 path = "src/main.rs"
 
 [dependencies]
-hc4rs = { path = "../core" }
-hc4x-llm = { path = "../llm" }
+hc4rs = { version = "0.1.0", path = "../core" }
+hc4x-llm = { version = "0.1.0", path = "../llm" }

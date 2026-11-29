@@ -4,9 +4,12 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 description = "Safe Rust GPU tensor engine, WGSL compute kernels, Vulkan P2P collectives, and exact workload optimizer (hc4x core & Rust SDK)."
+authors.workspace = true
 license.workspace = true
 repository.workspace = true
-publish = false
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
 
 [lib]
 name = "hc4rs"

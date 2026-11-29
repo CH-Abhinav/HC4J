@@ -4,9 +4,12 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 description = "Standalone pure-Rust GPU LLM inference engine (GGUF + Safetensors) built on hc4rs."
+authors.workspace = true
 license.workspace = true
 repository.workspace = true
-publish = false
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
 
 [dependencies]
-hc4rs = { path = "../core" }
+hc4rs = { version = "0.1.0", path = "../core" }

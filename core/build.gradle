@@ -1,9 +1,16 @@
 plugins {
     id 'java-library'
+    id 'maven-publish'
+    id 'signing'
 }
 
 base {
     archivesName = 'hc4j'
+}
+
+java {
+    withSourcesJar()
+    withJavadocJar()
 }
 
 dependencies {
@@ -23,8 +30,14 @@ def nativeReleaseBinary = file("${rootDir}/native/target/release/${libName}")
 
 def skipRust = project.hasProperty('skipRustBuild') && project.property('skipRustBuild') == 'true'
 
+def computeSha256Hex = { File f ->
+    def digest = java.security.MessageDigest.getInstance("SHA-256")
+    def hashBytes = digest.digest(f.bytes)
+    hashBytes.collect { String.format("%02x", it) }.join("")
+}
+
 tasks.register('buildRust', Exec) {
-    description = 'Compiles the HC4J Rust WebGPU backend via Cargo.'
+    description = 'Compiles the HC4J Rust WebGPU FFI shared library via Cargo.'
     group = 'build'
     workingDir = rootDir
 
@@ -37,9 +50,9 @@ tasks.register('buildRust', Exec) {
     outputs.file(nativeReleaseBinary)
 
     if (System.getProperty("os.name").toLowerCase().contains("windows")) {
-        commandLine 'cmd', '/c', 'cargo build --manifest-path native/Cargo.toml --release'
+        commandLine 'cmd', '/c', 'cargo build --manifest-path native/Cargo.toml --release -p hc4x-ffi'
     } else {
-        commandLine 'sh', '-c', 'cargo build --manifest-path native/Cargo.toml --release'
+        commandLine 'sh', '-c', 'cargo build --manifest-path native/Cargo.toml --release -p hc4x-ffi'
     }
 }
 
@@ -59,14 +72,8 @@ sourceSets.main.resources.srcDir(versionPropsDir)
 tasks.named('processResources') {
     dependsOn generateVersionProperties
 }
-
-tasks.named('jar') {
-    manifest {
-        attributes(
-            'Implementation-Title': 'HC4J Core',
-            'Implementation-Version': project.version
-        )
-    }
+tasks.named('sourcesJar') {
+    dependsOn generateVersionProperties
 }
 
 // Stage native library for packaging
@@ -88,12 +95,98 @@ def stageNativeLib = tasks.register('stageNativeLib') {
         targetDir.mkdirs()
         def targetFile = new File(targetDir, libName)
         java.nio.file.Files.copy(nativeReleaseBinary.toPath(), targetFile.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+        new File(targetDir, "${libName}.sha256").text = computeSha256Hex(targetFile) + "\n"
+    }
+}
 
-        def digest = java.security.MessageDigest.getInstance("SHA-256")
-        def bytes = targetFile.bytes
-        def hashBytes = digest.digest(bytes)
-        def sha256Hex = hashBytes.collect { String.format("%02x", it) }.join("")
-        new File(targetDir, "${libName}.sha256").text = sha256Hex + "\n"
+// Pinned release checksums map (META-INF/hc4j/natives-checksums.properties) for NativeLoader Stage 5
+def generatedChecksumsDir = layout.buildDirectory.dir("generated-checksums")
+def generateNativeChecksums = tasks.register('generateNativeChecksums') {
+    description = 'Generates META-INF/hc4j/natives-checksums.properties from -PnativesBundleDir (or -PattachNativeJarsDir) when supplied.'
+    group = 'build'
+    onlyIf { project.hasProperty('nativesBundleDir') }
+    outputs.dir(generatedChecksumsDir)
+
+    doLast {
+        def resolveDir = { String raw ->
+            def f = new File(raw)
+            if (f.isAbsolute()) return f
+            def fromRoot = rootProject.file(raw)
+            return fromRoot.exists() ? fromRoot : project.file(raw)
+        }
+        def bundleDir = resolveDir(project.property('nativesBundleDir').toString())
+        def map = new TreeMap<String, String>()
+
+        // Prefer classifier JAR digests when -PattachNativeJarsDir is also supplied (matches Stage 5 JAR downloads).
+        if (project.hasProperty('attachNativeJarsDir')) {
+            def jarsDir = resolveDir(project.property('attachNativeJarsDir').toString())
+            if (jarsDir.isDirectory()) {
+                jarsDir.listFiles()?.each { File jf ->
+                    def prefix = "hc4j-${project.version}-"
+                    if (jf.name.startsWith(prefix) && jf.name.endsWith(".jar") && !jf.name.endsWith("-all.jar")
+                            && !jf.name.endsWith("-sources.jar") && !jf.name.endsWith("-javadoc.jar")) {
+                        def cls = jf.name.substring(prefix.length(), jf.name.length() - 4)
+                        def sidecar = new File(jarsDir, "${jf.name}.sha256")
+                        def sha = sidecar.isFile() ? sidecar.text.trim().split(/\s+/)[0] : computeSha256Hex(jf)
+                        map.put(cls, sha.toLowerCase())
+                    }
+                }
+            }
+        }
+
+        // Fall back to scanning <bundleDir>/META-INF/hc4j/natives/<classifier>/<libname>.
+        if (map.isEmpty()) {
+            def nativesRoot = new File(bundleDir, "META-INF/hc4j/natives")
+            if (nativesRoot.isDirectory()) {
+                nativesRoot.listFiles()?.each { File clsDir ->
+                    if (clsDir.isDirectory()) {
+                        def cls = clsDir.name
+                        def libFile = clsDir.listFiles()?.find { File f -> f.isFile() && !f.name.endsWith('.sha256') }
+                        if (libFile != null) {
+                            def sidecar = new File(clsDir, "${libFile.name}.sha256")
+                            def sha = sidecar.isFile() ? sidecar.text.trim().split(/\s+/)[0] : computeSha256Hex(libFile)
+                            map.put(cls, sha.toLowerCase())
+                        }
+                    }
+                }
+            }
+        }
+
+        def outFile = generatedChecksumsDir.get().file("META-INF/hc4j/natives-checksums.properties").asFile
+        outFile.parentFile.mkdirs()
+        def sb = new StringBuilder("# Auto-generated pinned SHA-256 digests for HC4J release natives\n")
+        map.each { String k, String v ->
+            sb.append("${k}=${v}\n")
+        }
+        outFile.text = sb.toString()
+    }
+}
+
+def nativeJarChecksum = tasks.register('nativeJarChecksum') {
+    description = 'Writes SHA-256 sidecar alongside the platform-specific native classifier JAR.'
+    group = 'build'
+    def jarFile = layout.buildDirectory.file("libs/hc4j-${project.version}-${currentClassifier}.jar")
+    def shaFile = layout.buildDirectory.file("libs/hc4j-${project.version}-${currentClassifier}.jar.sha256")
+    inputs.file(jarFile)
+    outputs.file(shaFile)
+    doLast {
+        def jf = jarFile.get().asFile
+        if (jf.isFile()) {
+            shaFile.get().asFile.text = "${computeSha256Hex(jf)}  ${jf.name}\n"
+        }
+    }
+}
+
+tasks.named('jar') {
+    manifest {
+        attributes(
+            'Implementation-Title': 'HC4J Core',
+            'Implementation-Version': project.version
+        )
+    }
+    if (project.hasProperty('nativesBundleDir')) {
+        dependsOn generateNativeChecksums
+        from(generatedChecksumsDir)
     }
 }
 
@@ -104,17 +197,29 @@ tasks.register('nativeJar', Jar) {
     archiveBaseName = 'hc4j'
     archiveClassifier = currentClassifier
     from(stagedNativesDir)
+    finalizedBy nativeJarChecksum
 }
 
 tasks.register('bundleAllJar', Jar) {
     description = 'Packages all-in-one fat bundle containing compiled classes, resources, and native binaries.'
     group = 'build'
-    dependsOn stageNativeLib
+    if (!project.hasProperty('nativesBundleDir')) {
+        dependsOn stageNativeLib
+    } else {
+        dependsOn generateNativeChecksums
+        from(generatedChecksumsDir)
+    }
     archiveBaseName = 'hc4j'
     archiveClassifier = 'all'
 
     from sourceSets.main.output
-    def nativesDir = project.hasProperty('nativesBundleDir') ? file(project.property('nativesBundleDir')) : stagedNativesDir
+    def resolveBundleDir = { String raw ->
+        def f = new File(raw)
+        if (f.isAbsolute()) return f
+        def fromRoot = rootProject.file(raw)
+        return fromRoot.exists() ? fromRoot : project.file(raw)
+    }
+    def nativesDir = project.hasProperty('nativesBundleDir') ? resolveBundleDir(project.property('nativesBundleDir').toString()) : stagedNativesDir
     from(nativesDir)
 
     manifest {
@@ -123,6 +228,78 @@ tasks.register('bundleAllJar', Jar) {
             'Implementation-Version': project.version
         )
     }
+}
+
+publishing {
+    publications {
+        mavenJava(MavenPublication) {
+            from components.java
+            groupId = 'io.github.ch-abhinav'
+            artifactId = 'hc4j'
+            version = project.version.toString()
+
+            if (project.hasProperty('attachNativeJarsDir')) {
+                def rawDir = project.property('attachNativeJarsDir').toString()
+                def jarsDir = new File(rawDir).isAbsolute() ? new File(rawDir) : (rootProject.file(rawDir).exists() ? rootProject.file(rawDir) : file(rawDir))
+                if (jarsDir.isDirectory()) {
+                    def prefix = "hc4j-${project.version}-"
+                    jarsDir.listFiles()?.sort { it.name }?.each { File jf ->
+                        if (jf.name.startsWith(prefix) && jf.name.endsWith(".jar")
+                                && !jf.name.endsWith("-sources.jar")
+                                && !jf.name.endsWith("-javadoc.jar")) {
+                            def cls = jf.name.substring(prefix.length(), jf.name.length() - 4)
+                            artifact(jf) {
+                                classifier = cls
+                            }
+                        }
+                    }
+                }
+            }
+
+            pom {
+                name = 'hc4j'
+                description = 'Zero-CUDA heterogeneous GPU tensor, Vulkan P2P collective, and exact convex scheduling engine for Java 25 (Panama FFM)'
+                url = 'https://github.com/CH-Abhinav/HC4J'
+                licenses {
+                    license {
+                        name = 'The Apache License, Version 2.0'
+                        url = 'https://www.apache.org/licenses/LICENSE-2.0.txt'
+                    }
+                }
+                developers {
+                    developer {
+                        id = 'ch-abhinav'
+                        name = 'Abhinav Chinnala'
+                        email = 'chinnala.abhinav5@gmail.com'
+                    }
+                }
+                scm {
+                    connection = 'scm:git:git://github.com/CH-Abhinav/HC4J.git'
+                    developerConnection = 'scm:git:ssh://github.com/CH-Abhinav/HC4J.git'
+                    url = 'https://github.com/CH-Abhinav/HC4J'
+                }
+            }
+        }
+    }
+
+    repositories {
+        maven {
+            name = 'stagingBundle'
+            url = layout.buildDirectory.dir('staging-repo')
+        }
+    }
+}
+
+signing {
+    def key = findProperty('signingKey') ?: System.getenv('ORG_GRADLE_PROJECT_signingKey')
+    def pass = findProperty('signingPassword') ?: System.getenv('ORG_GRADLE_PROJECT_signingPassword') ?: ''
+    if (key != null && !key.toString().isBlank()) {
+        useInMemoryPgpKeys(key.toString(), pass.toString())
+    }
+    required = {
+        findProperty('signingKey') != null || System.getenv('ORG_GRADLE_PROJECT_signingKey') != null
+    }
+    sign publishing.publications.mavenJava
 }
 
 tasks.named('test') {

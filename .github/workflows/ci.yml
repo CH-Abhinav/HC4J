@@ -1,0 +1,153 @@
+name: CI
+
+on:
+  push:
+    branches: [main, dev]
+  pull_request:
+    branches: [main, dev]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  rust-clippy-and-check:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust MSRV 1.88 (Linux check)
+        if: matrix.os == 'ubuntu-latest'
+        uses: dtolnay/rust-toolchain@1.88.0
+
+      - name: Verify MSRV 1.88 check
+        if: matrix.os == 'ubuntu-latest'
+        run: cargo check --manifest-path native/Cargo.toml --workspace --all-targets
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Run cargo clippy with -D warnings
+        run: cargo clippy --manifest-path native/Cargo.toml --workspace --all-targets -- -D warnings
+
+  full-stack-linux-lavapipe:
+    runs-on: ubuntu-latest
+    env:
+      VK_ICD_FILENAMES: /usr/share/vulkan/icd.d/lvp_icd.x86_64.json
+      HC4J_COLLECTIVE_INCLUDE_CPU: "1"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Vulkan Mesa Lavapipe drivers
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers libvulkan1 vulkan-tools
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Set up JDK 25
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "25"
+
+      - name: Set up Python 3.12 and NumPy
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python3 -m pip install --upgrade numpy
+
+      - name: Run full Rust workspace tests on Lavapipe GPU
+        run: cargo test --manifest-path native/Cargo.toml --workspace -- --test-threads=1
+
+      - name: Build release Rust binaries
+        run: cargo build --manifest-path native/Cargo.toml --release --workspace
+
+      - name: Run Gradle Java tests, Javadoc, JMH compile, and nativeJar
+        run: ./gradlew :core:test :examples:test :core:javadoc :examples:javadoc :benchmarks:compileJmhJava :core:nativeJar --no-daemon -PskipRustBuild=true
+
+      - name: Verify strict java.base JPMS descriptor
+        shell: bash
+        run: |
+          JAR_FILE=$(ls core/build/libs/hc4j-*.jar | grep -vE '(-sources|-javadoc|-linux|-windows|-macos|-all)\.jar$' | head -n 1)
+          DESC=$(jar --describe-module --file "$JAR_FILE")
+          echo "$DESC"
+          echo "$DESC" | grep -q "requires java.base mandated"
+          for pkg in hc4j hc4j.collective hc4j.engine hc4j.linalg hc4j.nn; do
+            echo "$DESC" | grep -q "exports $pkg"
+          done
+
+      - name: Run Python hc4py tests including isolated wheel test
+        env:
+          PYTHONPATH: sdks/python
+        run: python3 -m unittest discover -s sdks/python/tests -v
+
+      - name: Smoke test release hc4x CLI
+        run: |
+          ./native/target/release/hc4x info
+          ./native/target/release/hc4x bench --quick --json
+
+  java-and-python-cross-os:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            classifier: windows-x86_64
+            lib_path: native/target/release/hc4j.dll
+          - os: macos-latest
+            classifier: macos-aarch64
+            lib_path: native/target/release/libhc4j.dylib
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Set up JDK 25
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "25"
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Build release FFI and CLI binaries
+        run: cargo build --manifest-path native/Cargo.toml --release -p hc4x-ffi -p hc4x-cli
+
+      - name: Run Rust headless unit and shader validation tests
+        run: |
+          cargo test --manifest-path native/Cargo.toml -p hc4rs --lib -- shader_validation planner slab lru budget spill
+          cargo test --manifest-path native/Cargo.toml -p hc4x-ffi --lib
+          cargo test --manifest-path native/Cargo.toml -p hc4x-llm --lib
+          cargo test --manifest-path native/Cargo.toml -p hc4x-cli --lib
+
+      - name: Run Gradle cross-OS compilation, Javadoc, and nativeJar
+        run: ./gradlew :core:compileJava :core:compileTestJava :core:javadoc :examples:compileJava :benchmarks:compileJmhJava :core:nativeJar --no-daemon -PskipRustBuild=true
+
+      - name: Build platform wheel cleanly via build_hc4py_wheel.py
+        run: python3 scripts/build_hc4py_wheel.py --classifier ${{ matrix.classifier }} --native-lib ${{ matrix.lib_path }} --out-dir dist-wheels
+
+      - name: Dry-run installer script (Windows)
+        if: matrix.os == 'windows-latest'
+        shell: pwsh
+        run: ./scripts/install.ps1 -DryRun
+
+      - name: Dry-run installer script (macOS)
+        if: matrix.os == 'macos-latest'
+        run: sh scripts/install.sh --dry-run

@@ -5,20 +5,34 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "hc4py"
 version = "0.1.0"
-description = "Thin, zero-logic Python SDK over hc4x-ffi GPU engine and Exact Theorems 1-4 collective optimizer"
+description = "Zero-CUDA heterogeneous GPU tensor, Vulkan P2P collective, and exact convex scheduling SDK for Python"
+readme = "README.md"
 license = { text = "Apache-2.0" }
 authors = [{ name = "Abhinav Chinnala", email = "chinnala.abhinav5@gmail.com" }]
-requires-python = ">=3.11"
+requires-python = ">=3.10"
 dependencies = []
+keywords = ["gpu", "vulkan", "webgpu", "tensor", "llm", "collective", "hc4x"]
 classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
     "License :: OSI Approved :: Apache Software License",
+    "Operating System :: Microsoft :: Windows",
+    "Operating System :: POSIX :: Linux",
+    "Operating System :: MacOS",
     "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
     "Programming Language :: Python :: 3.14",
     "Topic :: Scientific/Engineering :: Artificial Intelligence",
 ]
+
+[project.urls]
+Homepage = "https://github.com/CH-Abhinav/HC4J"
+Repository = "https://github.com/CH-Abhinav/HC4J"
+Issues = "https://github.com/CH-Abhinav/HC4J/issues"
 
 [project.optional-dependencies]
 numpy = ["numpy>=1.24"]

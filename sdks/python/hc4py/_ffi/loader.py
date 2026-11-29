@@ -28,8 +28,17 @@ def _platform_lib_names() -> list[str]:
     return ["libhc4j.so"]
 
 
+def _current_classifier() -> str:
+    system = platform.system().lower()
+    machine = platform.machine().lower()
+    os_tag = "windows" if system == "windows" else ("macos" if system == "darwin" else "linux")
+    arch_tag = "aarch64" if machine in ("aarch64", "arm64") else "x86_64"
+    return f"{os_tag}-{arch_tag}"
+
+
 def _candidate_paths() -> list[Path]:
     names = _platform_lib_names()
+    classifier = _current_classifier()
     candidates: list[Path] = []
 
     for env_var in ("HC4X_NATIVE_PATH", "HC4J_NATIVE_PATH"):
@@ -44,6 +53,7 @@ def _candidate_paths() -> list[Path]:
 
     pkg_dir = Path(__file__).resolve().parent.parent
     for name in names:
+        candidates.append(pkg_dir / "_native" / classifier / name)
         candidates.append(pkg_dir / name)
         candidates.append(pkg_dir / "lib" / name)
 
