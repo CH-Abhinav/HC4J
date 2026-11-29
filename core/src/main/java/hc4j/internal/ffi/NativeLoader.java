@@ -127,6 +127,17 @@ public final class NativeLoader {
 
     /**
      * 5-Stage deterministic resolution returning the absolute path to the native library.
+     *
+     * @param platform            target platform descriptor
+     * @param classLoader         classloader used for Stage 2 classpath lookup and pinned checksums
+     * @param cacheDir            cache directory for extracted/downloaded native binaries
+     * @param explicitPath        Stage 1 explicit file or directory override
+     * @param downloadUrlTemplate Stage 5 download URL template
+     * @param downloadEnabled     Stage 5 auto-download toggle (null = pinned-checksum only)
+     * @param verifyChecksum      whether Stage 5 verifies SHA-256 digests
+     * @param enableDevSearch     whether Stage 4 local source-tree fallback is enabled
+     * @param diagnostics         output list populated with stage-by-stage trace messages
+     * @return resolved path to the native library
      */
     public static Path resolve(
             Platform platform,
@@ -137,6 +148,46 @@ public final class NativeLoader {
             Boolean downloadEnabled,
             Boolean verifyChecksum,
             boolean enableDevSearch,
+            List<String> diagnostics) {
+        return resolve(
+                platform,
+                classLoader,
+                cacheDir,
+                explicitPath,
+                downloadUrlTemplate,
+                downloadEnabled,
+                verifyChecksum,
+                enableDevSearch,
+                System.getProperty("java.library.path"),
+                diagnostics);
+    }
+
+    /**
+     * 5-Stage deterministic resolution returning the absolute path to the native library,
+     * with an explicit {@code javaLibraryPath} string for Stage 3 isolation.
+     *
+     * @param platform            target platform descriptor
+     * @param classLoader         classloader used for Stage 2 classpath lookup and pinned checksums
+     * @param cacheDir            cache directory for extracted/downloaded native binaries
+     * @param explicitPath        Stage 1 explicit file or directory override
+     * @param downloadUrlTemplate Stage 5 download URL template
+     * @param downloadEnabled     Stage 5 auto-download toggle (null = pinned-checksum only)
+     * @param verifyChecksum      whether Stage 5 verifies SHA-256 digests
+     * @param enableDevSearch     whether Stage 4 local source-tree fallback is enabled
+     * @param javaLibraryPath     Stage 3 library search path (null or blank skips Stage 3)
+     * @param diagnostics         output list populated with stage-by-stage trace messages
+     * @return resolved path to the native library
+     */
+    public static Path resolve(
+            Platform platform,
+            ClassLoader classLoader,
+            Path cacheDir,
+            String explicitPath,
+            String downloadUrlTemplate,
+            Boolean downloadEnabled,
+            Boolean verifyChecksum,
+            boolean enableDevSearch,
+            String javaLibraryPath,
             List<String> diagnostics) {
 
         String version = getVersion();
@@ -196,9 +247,8 @@ public final class NativeLoader {
         }
 
         // Stage 3: java.library.path Search
-        String javaLibPath = System.getProperty("java.library.path");
-        if (javaLibPath != null && !javaLibPath.isBlank()) {
-            String[] entries = javaLibPath.split(File.pathSeparator);
+        if (javaLibraryPath != null && !javaLibraryPath.isBlank()) {
+            String[] entries = javaLibraryPath.split(File.pathSeparator);
             for (String entry : entries) {
                 if (!entry.isBlank()) {
                     Path candidate = Paths.get(entry).resolve(libName);

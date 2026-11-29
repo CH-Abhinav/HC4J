@@ -543,3 +543,58 @@ def kv_cache_append(cache: Tensor, new_values: Tensor, pos_offset: int) -> None:
             "dispatch_kv_cache_append_f32",
             lib,
         )
+
+
+def gqa_decode_attention(q: Tensor, k_cache: Tensor, v_cache: Tensor, total_len: int, scale: float) -> Tensor:
+    q.ensure_open()
+    k_cache.ensure_open()
+    v_cache.ensure_open()
+    if q.dtype != DType.f32 or k_cache.dtype != DType.f32 or v_cache.dtype != DType.f32:
+        raise InvalidParamError("gqa_decode_attention requires f32 tensors")
+    require_contiguous_output(k_cache)
+    require_contiguous_output(v_cache)
+    if k_cache.ndim != 3 or v_cache.ndim != 3 or k_cache.shape != v_cache.shape:
+        raise InvalidParamError("k_cache and v_cache must be 3-D [num_kv_heads, max_seq_len, head_dim] with matching shapes")
+    num_kv_heads, max_seq_len, kv_head_dim = k_cache.shape
+    lib = get_library()
+    with ExitStack() as stack:
+        eq = _prepare_contiguous(stack, q)
+        if eq.ndim == 3 and eq.shape[0] == 1:
+            num_heads, head_dim = eq.shape[1], eq.shape[2]
+            out_shape: tuple[int, ...] = (1, num_heads * head_dim)
+        elif eq.ndim == 2:
+            num_heads, head_dim = eq.shape
+            out_shape = (num_heads, head_dim)
+        else:
+            raise InvalidParamError(f"gqa_decode_attention q must be [1, H, D] or [H, D], got {eq.shape}")
+        if head_dim != kv_head_dim:
+            raise InvalidParamError(f"head_dim mismatch: q={head_dim}, cache={kv_head_dim}")
+        if num_kv_heads <= 0 or num_heads <= 0 or num_heads % num_kv_heads != 0:
+            raise InvalidParamError(f"num_heads ({num_heads}) must be positive and divisible by num_kv_heads ({num_kv_heads})")
+        if total_len <= 0 or total_len > max_seq_len:
+            raise InvalidParamError(f"total_len ({total_len}) must be in 1..={max_seq_len}")
+        if not math.isfinite(scale):
+            raise InvalidParamError("gqa_decode_attention scale must be finite")
+
+        out = Tensor.empty(out_shape, DType.f32)
+        try:
+            check_status(
+                lib.dispatch_gqa_decode_attn_f32(
+                    eq.vram_id,
+                    k_cache.vram_id,
+                    v_cache.vram_id,
+                    out.vram_id,
+                    num_heads,
+                    num_kv_heads,
+                    max_seq_len,
+                    total_len,
+                    head_dim,
+                    _f32_bits(scale),
+                ),
+                "dispatch_gqa_decode_attn_f32",
+                lib,
+            )
+            return out
+        except Exception:
+            out.close()
+            raise

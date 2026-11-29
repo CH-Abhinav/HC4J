@@ -245,4 +245,115 @@ public final class TransformerOps {
             throw new RuntimeException("HC4J GPU Error: kvCacheAppend failed", t);
         }
     }
+
+    /**
+     * Single-token grouped-query/multi-head decode attention reading directly from pre-allocated
+     * VRAM KV caches {@code [numKvHeads, maxSeqLen, headDim]} up to {@code totalLen} tokens.
+     *
+     * @param q        query tensor of shape {@code [1, numHeads, headDim]} or {@code [numHeads, headDim]}
+     * @param kCache   key cache tensor {@code [numKvHeads, maxSeqLen, headDim]}
+     * @param vCache   value cache tensor {@code [numKvHeads, maxSeqLen, headDim]}
+     * @param totalLen active token count {@code 1..=maxSeqLen}
+     * @param scale    attention logit scale (typically {@code 1 / sqrt(headDim)})
+     * @return context tensor of shape {@code [1, numHeads * headDim]} for 3-D {@code q} or
+     *         {@code [numHeads, headDim]} for 2-D {@code q}
+     */
+    public static Tensor gqaDecodeAttention(Tensor q, Tensor kCache, Tensor vCache, int totalLen, float scale) {
+        Objects.requireNonNull(q, "q");
+        Objects.requireNonNull(kCache, "kCache");
+        Objects.requireNonNull(vCache, "vCache");
+
+        TensorAccess access = TensorAccess.getInstance();
+        access.ensureOpen(q);
+        access.ensureOpen(kCache);
+        access.ensureOpen(vCache);
+
+        ValidUtil.requireOperandF32("gqaDecodeAttention q", q.getDType());
+        ValidUtil.requireOperandF32("gqaDecodeAttention kCache", kCache.getDType());
+        ValidUtil.requireOperandF32("gqaDecodeAttention vCache", vCache.getDType());
+
+        if (!kCache.isContiguous() || access.elementOffset(kCache) != 0) {
+            throw new IllegalArgumentException("gqaDecodeAttention kCache must be contiguous with zero offset");
+        }
+        if (!vCache.isContiguous() || access.elementOffset(vCache) != 0) {
+            throw new IllegalArgumentException("gqaDecodeAttention vCache must be contiguous with zero offset");
+        }
+        if (!Float.isFinite(scale)) {
+            throw new IllegalArgumentException("gqaDecodeAttention scale must be finite, got " + scale);
+        }
+
+        try (ValidUtil.SafeOperand safeQ = ValidUtil.prepareContiguousZeroOffset(q)) {
+            Tensor eq = safeQ.tensor();
+            int[] qShape = access.getShapeUnsafe(eq);
+            int[] kShape = access.getShapeUnsafe(kCache);
+            int[] vShape = access.getShapeUnsafe(vCache);
+
+            if (kShape.length != 3 || vShape.length != 3) {
+                throw new IllegalArgumentException("kCache and vCache must be 3-D [numKvHeads, maxSeqLen, headDim]");
+            }
+            if (!Arrays.equals(kShape, vShape)) {
+                throw new IllegalArgumentException(
+                        "kCache and vCache shapes must match: k=" + Arrays.toString(kShape)
+                                + ", v=" + Arrays.toString(vShape));
+            }
+
+            final int numHeads;
+            final int headDim;
+            final int[] outShape;
+            if (qShape.length == 3 && qShape[0] == 1) {
+                numHeads = qShape[1];
+                headDim = qShape[2];
+                outShape = new int[]{1, numHeads * headDim};
+            } else if (qShape.length == 2) {
+                numHeads = qShape[0];
+                headDim = qShape[1];
+                outShape = new int[]{numHeads, headDim};
+            } else {
+                throw new IllegalArgumentException(
+                        "gqaDecodeAttention q must be [1, numHeads, headDim] or [numHeads, headDim], got "
+                                + Arrays.toString(qShape));
+            }
+
+            int numKvHeads = kShape[0];
+            int maxSeqLen = kShape[1];
+            int kvHeadDim = kShape[2];
+
+            if (headDim != kvHeadDim) {
+                throw new IllegalArgumentException(
+                        "headDim mismatch: q has " + headDim + " but KV cache has " + kvHeadDim);
+            }
+            if (numKvHeads <= 0 || numHeads <= 0 || numHeads % numKvHeads != 0) {
+                throw new IllegalArgumentException(
+                        "numHeads (" + numHeads + ") must be positive and divisible by numKvHeads (" + numKvHeads + ")");
+            }
+            if (totalLen <= 0 || totalLen > maxSeqLen) {
+                throw new IllegalArgumentException(
+                        "totalLen (" + totalLen + ") must be in 1..=" + maxSeqLen);
+            }
+
+            Tensor out = Tensor.empty(DType.f32, outShape);
+            try {
+                int status = NativeBindings.dispatchGqaDecodeAttnF32(
+                        access.getVramId(eq),
+                        access.getVramId(kCache),
+                        access.getVramId(vCache),
+                        access.getVramId(out),
+                        numHeads,
+                        numKvHeads,
+                        maxSeqLen,
+                        totalLen,
+                        headDim,
+                        Float.floatToRawIntBits(scale));
+                NativeEngine.checkStatus(status, "TransformerOps.gqaDecodeAttention");
+                return out;
+            } catch (RuntimeException | Error e) {
+                out.close();
+                throw e;
+            }
+        } catch (RuntimeException | Error e) {
+            throw e;
+        } catch (Throwable t) {
+            throw new RuntimeException("HC4J GPU Error: gqaDecodeAttention failed", t);
+        }
+    }
 }

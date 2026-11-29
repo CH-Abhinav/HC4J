@@ -420,15 +420,19 @@ class LlamaRunnerTest {
             assertEquals((long) config.vocabSize() * 4L, d2hAfterPrefill - d2hBeforePrefill,
                     "Expected ONLY the final [vocabSize] logits readback during 2-layer GQA Prefill");
 
-            // Decode step: ONLY final [vocabSize] logits downloaded
+            // Decode step: ONLY final [vocabSize] logits downloaded, and batched into <= 4 submissions
             int nextTok = LlamaRunner.argmax(prefillLogits);
             long d2hBeforeDecode = Engine.engineStats().deviceToHostBytes();
+            long subsBeforeDecode = Engine.engineStats().submissions();
             float[] decodeLogits = runner.forward(new int[]{nextTok});
             long d2hAfterDecode = Engine.engineStats().deviceToHostBytes();
+            long subsAfterDecode = Engine.engineStats().submissions();
 
             assertEquals(config.vocabSize(), decodeLogits.length);
             assertEquals((long) config.vocabSize() * 4L, d2hAfterDecode - d2hBeforeDecode,
                     "Expected ONLY the final [vocabSize] logits readback during 2-layer GQA Decode");
+            assertTrue(subsAfterDecode - subsBeforeDecode <= 4,
+                    "Expected batched single-GPU decode to use <= 4 submissions, got " + (subsAfterDecode - subsBeforeDecode));
         }
     }
 

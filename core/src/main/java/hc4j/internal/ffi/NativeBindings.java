@@ -217,6 +217,9 @@ public final class NativeBindings {
                 FunctionDescriptor.of(JAVA_INT, JAVA_LONG, JAVA_LONG, JAVA_INT, JAVA_INT, JAVA_INT, JAVA_INT, JAVA_INT, JAVA_INT));
         static final MethodHandle DISPATCH_KV_CACHE_APPEND_F32 = bind("dispatch_kv_cache_append_f32",
                 FunctionDescriptor.of(JAVA_INT, JAVA_LONG, JAVA_LONG, JAVA_INT, JAVA_INT, JAVA_INT, JAVA_INT, JAVA_INT));
+        static final MethodHandle DISPATCH_GQA_DECODE_ATTN_F32 = bind("dispatch_gqa_decode_attn_f32",
+                FunctionDescriptor.of(JAVA_INT, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG,
+                        JAVA_INT, JAVA_INT, JAVA_INT, JAVA_INT, JAVA_INT, JAVA_INT));
 
         @SuppressWarnings("restricted")
         private static MethodHandle bind(String name, FunctionDescriptor desc) {
@@ -448,5 +451,12 @@ public final class NativeBindings {
                                                int headDim, int seqLen, int posOffset) throws Throwable {
         return (int) Holder.DISPATCH_KV_CACHE_APPEND_F32.invokeExact(
                 src, cache, numKvHeads, maxSeqLen, headDim, seqLen, posOffset);
+    }
+
+    public static int dispatchGqaDecodeAttnF32(long q, long kCache, long vCache, long out,
+                                               int numHeads, int numKvHeads, int maxSeqLen,
+                                               int totalLen, int headDim, int scaleBits) throws Throwable {
+        return (int) Holder.DISPATCH_GQA_DECODE_ATTN_F32.invokeExact(
+                q, kCache, vCache, out, numHeads, numKvHeads, maxSeqLen, totalLen, headDim, scaleBits);
     }
 }

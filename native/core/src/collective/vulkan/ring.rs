@@ -15,11 +15,9 @@ pub(crate) use crate::collective::planner::chunk_range;
 #[inline]
 fn default_slice_count(max_chunk_bytes: vk::DeviceSize) -> usize {
     const MIB: vk::DeviceSize = 1024 * 1024;
-    if max_chunk_bytes < 2 * MIB {
+    if max_chunk_bytes < MIB {
         1
     } else if max_chunk_bytes < 4 * MIB {
-        2
-    } else if max_chunk_bytes < 16 * MIB {
         4
     } else {
         8
@@ -43,6 +41,48 @@ fn direct_reduce_enabled() -> bool {
         .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
 }
 
+fn spin_us_budget() -> u64 {
+    static SPIN_US: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *SPIN_US.get_or_init(|| {
+        std::env::var("HC4J_COLLECTIVE_SPIN_US")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(200)
+    })
+}
+
+fn wait_fence_adaptive(device: &ash::Device, fence: vk::Fence, spin_us: u64) -> Hc4jResult<()> {
+    if spin_us > 0 {
+        match unsafe { device.get_fence_status(fence) } {
+            Ok(true) => return Ok(()),
+            Ok(false) => {}
+            Err(e) => {
+                return Err(Hc4jError::Device(format!("get_fence_status failed: {e}")));
+            }
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_micros(spin_us);
+        loop {
+            std::hint::spin_loop();
+            match unsafe { device.get_fence_status(fence) } {
+                Ok(true) => return Ok(()),
+                Ok(false) => {
+                    if std::time::Instant::now() >= deadline {
+                        break;
+                    }
+                }
+                Err(e) => {
+                    return Err(Hc4jError::Device(format!("get_fence_status failed: {e}")));
+                }
+            }
+        }
+    }
+    unsafe {
+        device
+            .wait_for_fences(std::slice::from_ref(&fence), true, u64::MAX)
+            .map_err(|e| Hc4jError::Device(format!("wait_for_fences failed: {e}")))
+    }
+}
+
 fn drain_ranks_idle(nodes: &[GpuNode], order: &[usize]) {
     for &rank in order {
         unsafe {
@@ -57,6 +97,7 @@ fn wait_slot_fences(
     pipelines: &[Option<&mut ReducePipeline>],
     slot: usize,
     is_recv: bool,
+    spin_us: u64,
     active: &mut [[bool; EDGE_PIPELINE_SLOTS]],
 ) -> Hc4jResult<()> {
     for (pos, flags) in active.iter_mut().enumerate() {
@@ -64,12 +105,7 @@ fn wait_slot_fences(
             let rank = order[pos];
             let sync = pipelines[rank].as_deref().unwrap().sync(slot);
             let fence = if is_recv { sync.recv_fence } else { sync.send_fence };
-            unsafe {
-                nodes[rank]
-                    .device
-                    .wait_for_fences(std::slice::from_ref(&fence), true, u64::MAX)
-                    .map_err(|e| Hc4jError::Device(format!("wait_for_fences failed: {e}")))?;
-            }
+            wait_fence_adaptive(&nodes[rank].device, fence, spin_us)?;
             flags[slot] = false;
         }
     }
@@ -225,97 +261,27 @@ fn submit_step_b_recv_slice(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-fn run_ring_phase(
-    nodes: &[GpuNode],
-    pipelines: &mut [Option<&mut ReducePipeline>],
-    channels: &EdgeChannelCache,
-    order: &[usize],
-    user_buffers: &[vk::Buffer],
+#[inline]
+fn fill_round_chunk_ranges(
+    chunk_ranges: &mut Vec<(usize, usize)>,
     total_elements: usize,
-    num_slices: usize,
-    reduce: bool,
-    direct_reduce: bool,
-) -> Hc4jResult<()> {
-    let k_len = order.len();
-    let mut chunk_ranges = Vec::with_capacity(k_len);
-    let mut send_active = vec![[false; EDGE_PIPELINE_SLOTS]; k_len];
-    let mut recv_active = vec![[false; EDGE_PIPELINE_SLOTS]; k_len];
-
-    for round in 0..(k_len - 1) {
-        chunk_ranges.clear();
-        for pos in 0..k_len {
-            let chunk_idx = if reduce {
-                (pos + k_len - round) % k_len
-            } else {
-                (pos + 1 + k_len - round) % k_len
-            };
-            chunk_ranges.push(chunk_range(total_elements, k_len, chunk_idx));
-        }
-
-        // Kick off slice 0 Step A on slot 0 and wait before first Step B read.
-        submit_step_a_send_slice(
-            nodes,
-            pipelines,
-            channels,
-            order,
-            user_buffers,
-            &chunk_ranges,
-            num_slices,
-            0,
-            0,
-            &mut send_active,
-        )?;
-        wait_slot_fences(nodes, order, pipelines, 0, false, &mut send_active)?;
-        copy_staged_slice_hosts(channels, order, &chunk_ranges, num_slices, 0, 0);
-
-        for s in 0..num_slices {
-            let curr_slot = s % EDGE_PIPELINE_SLOTS;
-            submit_step_b_recv_slice(
-                nodes,
-                pipelines,
-                channels,
-                order,
-                user_buffers,
-                &chunk_ranges,
-                num_slices,
-                s,
-                curr_slot,
-                reduce,
-                direct_reduce,
-                &mut recv_active,
-            )?;
-
-            if s + 1 < num_slices {
-                let next_slot = (s + 1) % EDGE_PIPELINE_SLOTS;
-                // Ensure `next_slot` finished any prior Step B before reusing its buffers.
-                wait_slot_fences(nodes, order, pipelines, next_slot, true, &mut recv_active)?;
-                submit_step_a_send_slice(
-                    nodes,
-                    pipelines,
-                    channels,
-                    order,
-                    user_buffers,
-                    &chunk_ranges,
-                    num_slices,
-                    s + 1,
-                    next_slot,
-                    &mut send_active,
-                )?;
-                wait_slot_fences(nodes, order, pipelines, next_slot, false, &mut send_active)?;
-                copy_staged_slice_hosts(channels, order, &chunk_ranges, num_slices, s + 1, next_slot);
-            }
-        }
-
-        // Wait for all remaining Step B work before next round reads updated user buffers.
-        wait_slot_fences(nodes, order, pipelines, 0, true, &mut recv_active)?;
-        wait_slot_fences(nodes, order, pipelines, 1, true, &mut recv_active)?;
+    k_len: usize,
+    global_round: usize,
+) {
+    let reduce = global_round < (k_len - 1);
+    chunk_ranges.clear();
+    for pos in 0..k_len {
+        let chunk_idx = if reduce {
+            (pos + k_len - global_round) % k_len
+        } else {
+            let gather_round = global_round - (k_len - 1);
+            (pos + 1 + k_len - gather_round) % k_len
+        };
+        chunk_ranges.push(chunk_range(total_elements, k_len, chunk_idx));
     }
-
-    Ok(())
 }
 
-/// Executes a bidirectional, double-buffered ordered Ring AllReduce (sum) across `order`.
+/// Executes a bidirectional, double-buffered continuous-pipeline Ring AllReduce (sum) across `order`.
 pub(crate) fn ring_allreduce_ordered(
     nodes: &[GpuNode],
     pipelines: &mut [Option<&mut ReducePipeline>],
@@ -336,6 +302,7 @@ pub(crate) fn ring_allreduce_ordered(
     let max_slice_len = (max_chunk_len / num_slices) + usize::from(!max_chunk_len.is_multiple_of(num_slices));
     let max_slice_bytes = (max_slice_len * 4) as vk::DeviceSize;
     let direct_reduce = direct_reduce_enabled();
+    let spin_us = spin_us_budget();
 
     for &rank in order {
         pipelines[rank]
@@ -353,30 +320,101 @@ pub(crate) fn ring_allreduce_ordered(
     }
 
     let res = (|| -> Hc4jResult<()> {
-        // Phase 1: Scatter-Reduce (k_len - 1 rounds)
-        run_ring_phase(
+        let total_rounds = 2 * (k_len - 1);
+        let total_steps = total_rounds * num_slices;
+        let mut send_active = vec![[false; EDGE_PIPELINE_SLOTS]; k_len];
+        let mut recv_active = vec![[false; EDGE_PIPELINE_SLOTS]; k_len];
+
+        let mut recv_round = 0usize;
+        let mut recv_chunk_ranges = Vec::with_capacity(k_len);
+        fill_round_chunk_ranges(&mut recv_chunk_ranges, total_elements, k_len, 0);
+
+        let mut send_round = 0usize;
+        let mut send_chunk_ranges = recv_chunk_ranges.clone();
+
+        // Prime step 0 Step A (send) on slot 0 and wait before step 0 Step B reads.
+        submit_step_a_send_slice(
             nodes,
             pipelines,
             channels,
             order,
             user_buffers,
-            total_elements,
+            &send_chunk_ranges,
             num_slices,
-            true,
-            direct_reduce,
+            0,
+            0,
+            &mut send_active,
         )?;
-        // Phase 2: Allgather (k_len - 1 rounds)
-        run_ring_phase(
-            nodes,
-            pipelines,
-            channels,
-            order,
-            user_buffers,
-            total_elements,
-            num_slices,
-            false,
-            direct_reduce,
-        )
+        wait_slot_fences(nodes, order, pipelines, 0, false, spin_us, &mut send_active)?;
+        copy_staged_slice_hosts(channels, order, &send_chunk_ranges, num_slices, 0, 0);
+
+        for step in 0..total_steps {
+            let global_round = step / num_slices;
+            let slice_idx = step % num_slices;
+            let curr_slot = step % EDGE_PIPELINE_SLOTS;
+            let reduce = global_round < (k_len - 1);
+
+            if recv_round != global_round {
+                fill_round_chunk_ranges(&mut recv_chunk_ranges, total_elements, k_len, global_round);
+                recv_round = global_round;
+            }
+
+            submit_step_b_recv_slice(
+                nodes,
+                pipelines,
+                channels,
+                order,
+                user_buffers,
+                &recv_chunk_ranges,
+                num_slices,
+                slice_idx,
+                curr_slot,
+                reduce,
+                direct_reduce,
+                &mut recv_active,
+            )?;
+
+            if step + 1 < total_steps {
+                let next_step = step + 1;
+                let next_round = next_step / num_slices;
+                let next_slice = next_step % num_slices;
+                let next_slot = next_step % EDGE_PIPELINE_SLOTS;
+
+                // Ensure `next_slot` finished any prior Step B before reusing its buffers,
+                // and for `num_slices == 1` wait `curr_slot` so round `r` finishes writing
+                // `user_buffers` before round `r + 1` reads it on `send_queue`.
+                if num_slices == 1 {
+                    wait_slot_fences(nodes, order, pipelines, curr_slot, true, spin_us, &mut recv_active)?;
+                } else {
+                    wait_slot_fences(nodes, order, pipelines, next_slot, true, spin_us, &mut recv_active)?;
+                }
+
+                if send_round != next_round {
+                    fill_round_chunk_ranges(&mut send_chunk_ranges, total_elements, k_len, next_round);
+                    send_round = next_round;
+                }
+
+                submit_step_a_send_slice(
+                    nodes,
+                    pipelines,
+                    channels,
+                    order,
+                    user_buffers,
+                    &send_chunk_ranges,
+                    num_slices,
+                    next_slice,
+                    next_slot,
+                    &mut send_active,
+                )?;
+                wait_slot_fences(nodes, order, pipelines, next_slot, false, spin_us, &mut send_active)?;
+                copy_staged_slice_hosts(channels, order, &send_chunk_ranges, num_slices, next_slice, next_slot);
+            }
+        }
+
+        // Wait for any remaining Step B work across both slots before returning.
+        wait_slot_fences(nodes, order, pipelines, 0, true, spin_us, &mut recv_active)?;
+        wait_slot_fences(nodes, order, pipelines, 1, true, spin_us, &mut recv_active)?;
+        Ok(())
     })();
 
     if res.is_err() {
@@ -409,6 +447,7 @@ fn transfer_edge_persistent(
     let max_slice_len = (total_elements / num_slices) + usize::from(!total_elements.is_multiple_of(num_slices));
     let max_slice_bytes = (max_slice_len * 4) as vk::DeviceSize;
     let direct_reduce = direct_reduce_enabled();
+    let spin_us = spin_us_budget();
 
     if reduce_into_dst {
         pipelines[dst_rank]
@@ -445,12 +484,7 @@ fn transfer_edge_persistent(
                 .device
                 .cmd_copy_buffer(cb, src_buf, slot_ref.src_buffer(), &[region]);
         })?;
-        unsafe {
-            nodes[src_rank]
-                .device
-                .wait_for_fences(std::slice::from_ref(&src_sync.send_fence), true, u64::MAX)
-                .map_err(|e| Hc4jError::Device(format!("wait_for_fences failed: {e}")))?;
-        }
+        wait_fence_adaptive(&nodes[src_rank].device, src_sync.send_fence, spin_us)?;
         slot_ref.copy_host_if_staged(slice_bytes);
 
         let use_direct = direct_reduce && slot_ref.dst_supports_storage();
@@ -491,12 +525,7 @@ fn transfer_edge_persistent(
                 }
             }
         })?;
-        unsafe {
-            nodes[dst_rank]
-                .device
-                .wait_for_fences(std::slice::from_ref(&dst_sync.recv_fence), true, u64::MAX)
-                .map_err(|e| Hc4jError::Device(format!("wait_for_fences failed: {e}")))?;
-        }
+        wait_fence_adaptive(&nodes[dst_rank].device, dst_sync.recv_fence, spin_us)?;
     }
 
     Ok(())
@@ -746,9 +775,9 @@ mod tests {
 
         const MIB: vk::DeviceSize = 1024 * 1024;
         assert_eq!(sub_slice_count(512 * 1024, 131_072), 1);
-        assert_eq!(sub_slice_count(MIB, 262_144), 1);
-        assert_eq!(sub_slice_count(2 * MIB, 524_288), 2);
-        assert_eq!(sub_slice_count(8 * MIB, 2_097_152), 4);
+        assert_eq!(sub_slice_count(MIB, 262_144), 4);
+        assert_eq!(sub_slice_count(2 * MIB, 524_288), 4);
+        assert_eq!(sub_slice_count(8 * MIB, 2_097_152), 8);
         assert_eq!(sub_slice_count(32 * MIB, 8_388_608), 8);
         // Clamped by max_chunk_len for tiny prime lengths
         assert_eq!(sub_slice_count(4, 1), 1);

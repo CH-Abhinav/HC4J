@@ -500,7 +500,7 @@ int32_t dispatch_transpose_f32(uint64_t id_in, uint64_t id_out, uint32_t rows, u
 int32_t hc4j_matmul_plan(uint32_t m, uint32_t n, uint32_t k, uint32_t flags);
 
 /* ========================================================================= */
-/* 8. Neural Networks, Reductions & Fused Kernels (17 symbols)               */
+/* 8. Neural Networks, Reductions & Fused Kernels (18 symbols)               */
 /* ========================================================================= */
 
 int32_t dispatch_activation_f32(uint64_t id_a, uint64_t id_out, uint32_t rank,
@@ -517,6 +517,9 @@ int32_t dispatch_cross_entropy_rows(uint64_t id_logits, uint64_t id_targets, uin
 int32_t dispatch_add_row_bias_f32(uint64_t id_a, uint64_t id_bias, uint64_t id_out, uint32_t rows, uint32_t cols);
 int32_t dispatch_kv_cache_append_f32(uint64_t id_src, uint64_t id_cache, uint32_t num_kv_heads, uint32_t max_seq_len,
                                      uint32_t head_dim, uint32_t seq_len, uint32_t pos_offset);
+int32_t dispatch_gqa_decode_attn_f32(uint64_t id_q, uint64_t id_k_cache, uint64_t id_v_cache, uint64_t id_out,
+                                       uint32_t num_heads, uint32_t num_kv_heads, uint32_t max_seq_len,
+                                       uint32_t total_len, uint32_t head_dim, uint32_t scale_bits);
 int32_t dispatch_embedding(uint64_t id_table, uint64_t id_indices, uint64_t id_out, uint32_t vocab_size,
                            uint32_t hidden_dim, uint32_t num_tokens, uint32_t table_is_f16);
 int32_t dispatch_rope_f32(uint64_t id_in, uint64_t id_out, uint32_t batch, uint32_t seq_len, uint32_t num_heads,

@@ -20,6 +20,7 @@ import hc4j.DType;
 import hc4j.GpuScope;
 import hc4j.Slice;
 import hc4j.Tensor;
+import hc4j.engine.GpuBatch;
 import hc4j.collective.Collective;
 import hc4j.collective.DistributedExecutor;
 import hc4j.collective.DistributedMlpSession;
@@ -508,6 +509,7 @@ public final class LlamaRunner implements AutoCloseable {
                 : null;
 
         float[] logits;
+        boolean singleGpu = !useSplitKvDecode && !useTpMlp;
         try (GpuScope outerScope = GpuScope.open()) {
             Tensor causalMask = null;
             if (seqLen > 1) {
@@ -523,112 +525,118 @@ public final class LlamaRunner implements AutoCloseable {
             }
 
             Tensor tokenIds = outerScope.fromArray(tokens, seqLen);
-            Tensor hidden = outerScope.track(weights.embedTokens().embedding(tokenIds));
+            Tensor logitsTensor;
+            try (GpuBatch _ = singleGpu ? GpuBatch.open() : null) {
+                Tensor hidden = outerScope.track(weights.embedTokens().embedding(tokenIds));
 
-            for (int l = 0; l < config.numHiddenLayers(); l++) {
-                LlamaWeights.LayerWeights lw = weights.layer(l);
-                try (GpuScope layerScope = GpuScope.open()) {
-                    Tensor normX = layerScope.track(hidden.rmsNorm(lw.inputNorm(), eps));
-                    Tensor q = layerScope.track(Nn.linearTransposed(normX, lw.qProj(), lw.qBias()));
-                    Tensor k = layerScope.track(Nn.linearTransposed(normX, lw.kProj(), lw.kBias()));
-                    Tensor v = layerScope.track(Nn.linearTransposed(normX, lw.vProj(), lw.vBias()));
+                for (int l = 0; l < config.numHiddenLayers(); l++) {
+                    LlamaWeights.LayerWeights lw = weights.layer(l);
+                    try (GpuScope layerScope = GpuScope.open()) {
+                        Tensor normX = layerScope.track(hidden.rmsNorm(lw.inputNorm(), eps));
+                        Tensor q = layerScope.track(Nn.linearTransposed(normX, lw.qProj(), lw.qBias()));
+                        Tensor k = layerScope.track(Nn.linearTransposed(normX, lw.kProj(), lw.kBias()));
+                        Tensor v = layerScope.track(Nn.linearTransposed(normX, lw.vProj(), lw.vBias()));
 
-                    Tensor q3 = layerScope.track(q.reshape(seqLen, numHeads, headDim));
-                    Tensor k3 = layerScope.track(k.reshape(seqLen, numKvHeads, headDim));
-                    Tensor v3 = layerScope.track(v.reshape(seqLen, numKvHeads, headDim));
+                        Tensor q3 = layerScope.track(q.reshape(seqLen, numHeads, headDim));
+                        Tensor k3 = layerScope.track(k.reshape(seqLen, numKvHeads, headDim));
+                        Tensor v3 = layerScope.track(v.reshape(seqLen, numKvHeads, headDim));
 
-                    Nn.rope(q3, posOffset, ropeTheta, q3);
-                    Nn.rope(k3, posOffset, ropeTheta, k3);
+                        Nn.rope(q3, posOffset, ropeTheta, q3);
+                        Nn.rope(k3, posOffset, ropeTheta, k3);
 
-                    Nn.kvCacheAppend(kCaches[l], k3, posOffset);
-                    Nn.kvCacheAppend(vCaches[l], v3, posOffset);
+                        Nn.kvCacheAppend(kCaches[l], k3, posOffset);
+                        Nn.kvCacheAppend(vCaches[l], v3, posOffset);
 
-                    Tensor kActive = layerScope.track(kCaches[l].slice(Slice.all(), Slice.to(totalLen), Slice.all()));
-                    Tensor vActive = layerScope.track(vCaches[l].slice(Slice.all(), Slice.to(totalLen), Slice.all()));
-
-                    Tensor attnFlat;
-                    if (useSplitKvDecode) {
-                        Tensor qDec = layerScope.track(q3.reshape(numHeads, headDim));
-                        DistributedResult<Tensor> splitRes = DistributedExecutor.splitKvAttention(
-                                collective, qDec, kActive, vActive, scale, rolePlan);
-                        Tensor splitOut = layerScope.track(splitRes.value());
-                        attnFlat = layerScope.track(splitOut.reshape(1, numHeads * headDim));
-                        layerReports.add(splitRes.report());
-                    } else {
-                        Tensor kExp;
-                        Tensor vExp;
-                        if (groupSize == 1) {
-                            kExp = kActive;
-                            vExp = vActive;
+                        Tensor attnFlat;
+                        if (useSplitKvDecode) {
+                            Tensor kActive = layerScope.track(kCaches[l].slice(Slice.all(), Slice.to(totalLen), Slice.all()));
+                            Tensor vActive = layerScope.track(vCaches[l].slice(Slice.all(), Slice.to(totalLen), Slice.all()));
+                            Tensor qDec = layerScope.track(q3.reshape(numHeads, headDim));
+                            DistributedResult<Tensor> splitRes = DistributedExecutor.splitKvAttention(
+                                    collective, qDec, kActive, vActive, scale, rolePlan);
+                            Tensor splitOut = layerScope.track(splitRes.value());
+                            attnFlat = layerScope.track(splitOut.reshape(1, numHeads * headDim));
+                            layerReports.add(splitRes.report());
+                        } else if (seqLen == 1) {
+                            attnFlat = layerScope.track(Nn.gqaDecodeAttention(q3, kCaches[l], vCaches[l], totalLen, scale));
                         } else {
-                            kExp = layerScope.track(
-                                    layerScope.track(
-                                            layerScope.track(kActive.unsqueeze(1))
-                                                    .broadcastTo(numKvHeads, groupSize, totalLen, headDim))
-                                            .reshape(numHeads, totalLen, headDim));
-                            vExp = layerScope.track(
-                                    layerScope.track(
-                                            layerScope.track(vActive.unsqueeze(1))
-                                                    .broadcastTo(numKvHeads, groupSize, totalLen, headDim))
-                                            .reshape(numHeads, totalLen, headDim));
+                            Tensor kActive = layerScope.track(kCaches[l].slice(Slice.all(), Slice.to(totalLen), Slice.all()));
+                            Tensor vActive = layerScope.track(vCaches[l].slice(Slice.all(), Slice.to(totalLen), Slice.all()));
+                            Tensor kExp;
+                            Tensor vExp;
+                            if (groupSize == 1) {
+                                kExp = kActive;
+                                vExp = vActive;
+                            } else {
+                                kExp = layerScope.track(
+                                        layerScope.track(
+                                                layerScope.track(kActive.unsqueeze(1))
+                                                        .broadcastTo(numKvHeads, groupSize, totalLen, headDim))
+                                                .reshape(numHeads, totalLen, headDim));
+                                vExp = layerScope.track(
+                                        layerScope.track(
+                                                layerScope.track(vActive.unsqueeze(1))
+                                                        .broadcastTo(numKvHeads, groupSize, totalLen, headDim))
+                                                .reshape(numHeads, totalLen, headDim));
+                            }
+
+                            Tensor qH = layerScope.track(q3.permute(1, 0, 2)); // [H, S, D_h]
+                            Tensor kHT = layerScope.track(kExp.permute(0, 2, 1)); // [H, D_h, totalLen]
+                            Tensor scores = layerScope.track(qH.matmul(kHT)); // [H, S, totalLen]
+                            scores.muli(scale);
+                            if (causalMask != null) {
+                                scores.addi(causalMask);
+                            }
+                            Tensor probs = layerScope.track(Nn.softmax(scores)); // [H, S, totalLen]
+                            Tensor ctx = layerScope.track(probs.matmul(vExp)); // [H, S, D_h]
+                            Tensor ctxPerm = layerScope.track(ctx.permute(1, 0, 2)); // [S, H, D_h]
+                            attnFlat = layerScope.track(ctxPerm.reshape(seqLen, numHeads * headDim)); // [S, D]
                         }
 
-                        Tensor qH = layerScope.track(q3.permute(1, 0, 2)); // [H, S, D_h]
-                        Tensor kHT = layerScope.track(kExp.permute(0, 2, 1)); // [H, D_h, totalLen]
-                        Tensor scores = layerScope.track(qH.matmul(kHT)); // [H, S, totalLen]
-                        scores.muli(scale);
-                        if (causalMask != null) {
-                            scores.addi(causalMask);
-                        }
-                        Tensor probs = layerScope.track(Nn.softmax(scores)); // [H, S, totalLen]
-                        Tensor ctx = layerScope.track(probs.matmul(vExp)); // [H, S, D_h]
-                        Tensor ctxPerm = layerScope.track(ctx.permute(1, 0, 2)); // [S, H, D_h]
-                        attnFlat = layerScope.track(ctxPerm.reshape(seqLen, numHeads * headDim)); // [S, D]
-                    }
+                        Tensor projOut = layerScope.track(Nn.linearTransposed(attnFlat, lw.oProj(), lw.oBias()));
+                        Tensor outAttn = layerScope.track(hidden.add(projOut));
 
-                    Tensor projOut = layerScope.track(Nn.linearTransposed(attnFlat, lw.oProj(), lw.oBias()));
-                    Tensor outAttn = layerScope.track(hidden.add(projOut));
-
-                    Tensor normX2 = layerScope.track(outAttn.rmsNorm(lw.postAttentionNorm(), eps));
-                    Tensor down;
-                    if (useTpMlp) {
-                        DistributedMlpSession session = mlpSessions[l];
-                        if (session == null) {
-                            session = DistributedMlpSession.openSwiglu(
-                                    collective, decodeMlpPlan, lw.gateProj(), lw.upProj(), lw.downProj(), true);
-                            mlpSessions[l] = session;
+                        Tensor normX2 = layerScope.track(outAttn.rmsNorm(lw.postAttentionNorm(), eps));
+                        Tensor down;
+                        if (useTpMlp) {
+                            DistributedMlpSession session = mlpSessions[l];
+                            if (session == null) {
+                                session = DistributedMlpSession.openSwiglu(
+                                        collective, decodeMlpPlan, lw.gateProj(), lw.upProj(), lw.downProj(), true);
+                                mlpSessions[l] = session;
+                            } else {
+                                session.morph(decodeMlpPlan);
+                            }
+                            DistributedResult<Tensor> mlpRes = session.forwardWithReport(normX2);
+                            down = layerScope.track(mlpRes.value());
+                            if (!useSplitKvDecode) {
+                                layerReports.add(mlpRes.report());
+                            }
                         } else {
-                            session.morph(decodeMlpPlan);
+                            Tensor gateProj = layerScope.track(Nn.linearTransposed(normX2, lw.gateProj(), null));
+                            Tensor gate = layerScope.track(gateProj.silu());
+                            Tensor up = layerScope.track(Nn.linearTransposed(normX2, lw.upProj(), null));
+                            Tensor mlp = layerScope.track(gate.mul(up));
+                            down = layerScope.track(Nn.linearTransposed(mlp, lw.downProj(), null));
                         }
-                        DistributedResult<Tensor> mlpRes = session.forwardWithReport(normX2);
-                        down = layerScope.track(mlpRes.value());
-                        if (!useSplitKvDecode) {
-                            layerReports.add(mlpRes.report());
-                        }
-                    } else {
-                        Tensor gateProj = layerScope.track(Nn.linearTransposed(normX2, lw.gateProj(), null));
-                        Tensor gate = layerScope.track(gateProj.silu());
-                        Tensor up = layerScope.track(Nn.linearTransposed(normX2, lw.upProj(), null));
-                        Tensor mlp = layerScope.track(gate.mul(up));
-                        down = layerScope.track(Nn.linearTransposed(mlp, lw.downProj(), null));
-                    }
 
-                    Tensor nextHidden = outerScope.track(outAttn.add(down));
-                    hidden.close();
-                    hidden = nextHidden;
+                        Tensor nextHidden = outerScope.track(outAttn.add(down));
+                        hidden.close();
+                        hidden = nextHidden;
+                    }
                 }
-            }
 
-            Tensor lastTokenHidden;
-            if (seqLen == 1) {
-                lastTokenHidden = hidden;
-            } else {
-                Tensor lastSlice = outerScope.track(hidden.slice(Slice.range(seqLen - 1, seqLen), Slice.all()));
-                lastTokenHidden = outerScope.track(lastSlice.contiguous());
-            }
+                Tensor lastTokenHidden;
+                if (seqLen == 1) {
+                    lastTokenHidden = hidden;
+                } else {
+                    Tensor lastSlice = outerScope.track(hidden.slice(Slice.range(seqLen - 1, seqLen), Slice.all()));
+                    lastTokenHidden = outerScope.track(lastSlice.contiguous());
+                }
 
-            Tensor finalNorm = outerScope.track(lastTokenHidden.rmsNorm(weights.finalNorm(), eps));
-            Tensor logitsTensor = outerScope.track(Nn.linearTransposed(finalNorm, weights.lmHead(), null));
+                Tensor finalNorm = outerScope.track(lastTokenHidden.rmsNorm(weights.finalNorm(), eps));
+                logitsTensor = outerScope.track(Nn.linearTransposed(finalNorm, weights.lmHead(), null));
+            }
             logits = logitsTensor.toFloatArray();
         }
 

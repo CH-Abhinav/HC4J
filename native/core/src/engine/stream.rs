@@ -33,14 +33,14 @@ use crate::engine::{GPU_WAIT_TIMEOUT, lock_or_recover};
 
 /// A batch is submitted early once it holds this many passes, bounding both
 /// latency and the resources the open encoder keeps alive.
-pub const MAX_BATCH_PASSES: u32 = 256;
+pub const MAX_BATCH_PASSES: u32 = 1024;
 /// Maximum cumulative unsubmitted `queue.write_buffer` staging bytes before
 /// forcing a submission + wait so 246 MiB BAR1 heaps on discrete Linux GPUs
 /// never overflow across back-to-back tensor uploads.
 pub const MAX_PENDING_UPLOAD_BYTES: u64 = 32 << 20;
 /// Uniform slot size: the WebGPU maximum `min_uniform_buffer_offset_alignment`.
 pub const UNIFORM_SLOT: u64 = 256;
-pub const UNIFORM_SLOTS: u32 = 256;
+pub const UNIFORM_SLOTS: u32 = 1024;
 
 struct PendingClear {
     buffer: wgpu::Buffer,

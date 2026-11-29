@@ -5,8 +5,9 @@ use hc4rs::engine::error::{Hc4jError, Hc4jResult, ffi_guard};
 use hc4rs::kernels::elementwise::UnaryStrided;
 use hc4rs::kernels::fusion::run_fused_dispatch;
 use hc4rs::kernels::nn::{
-    run_activation_f32, run_cross_entropy_rows, run_embedding, run_kv_cache_append_f32, run_layernorm_rows_f32,
-    run_rmsnorm_rows_f32, run_rope_f32, run_row_bias, run_softmax_rows_f32,
+    run_activation_f32, run_cross_entropy_rows, run_embedding, run_gqa_decode_attn_f32,
+    run_kv_cache_append_f32, run_layernorm_rows_f32, run_rmsnorm_rows_f32, run_rope_f32,
+    run_row_bias, run_softmax_rows_f32,
 };
 use hc4rs::kernels::reduce::{
     Load, ReduceOp, run_axis_argmax, run_axis_reduce_f32, run_full, run_row_argmax, run_rows,
@@ -147,6 +148,35 @@ pub extern "C" fn dispatch_kv_cache_append_f32(
             head_dim,
             seq_len,
             pos_offset,
+        )
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn dispatch_gqa_decode_attn_f32(
+    id_q: u64,
+    id_k_cache: u64,
+    id_v_cache: u64,
+    id_out: u64,
+    num_heads: u32,
+    num_kv_heads: u32,
+    max_seq_len: u32,
+    total_len: u32,
+    head_dim: u32,
+    scale_bits: u32,
+) -> i32 {
+    ffi_guard("dispatch_gqa_decode_attn_f32", || {
+        run_gqa_decode_attn_f32(
+            id_q,
+            id_k_cache,
+            id_v_cache,
+            id_out,
+            num_heads,
+            num_kv_heads,
+            max_seq_len,
+            total_len,
+            head_dim,
+            scale_bits,
         )
     })
 }

@@ -94,7 +94,7 @@ class NativeLoaderTest {
         List<String> diagnostics = new ArrayList<>();
 
         UnsatisfiedLinkError err = assertThrows(UnsatisfiedLinkError.class, () ->
-                NativeLoader.resolve(platform, null, tempDir, nonExistent.toString(), null, false, true, false, diagnostics));
+                NativeLoader.resolve(platform, null, tempDir, nonExistent.toString(), null, false, true, false, null, diagnostics));
 
         assertTrue(err.getMessage().contains("Stage 1 failed"), err.getMessage());
         assertTrue(err.getMessage().contains("does_not_exist.so"), err.getMessage());
@@ -108,7 +108,7 @@ class NativeLoaderTest {
         Files.writeString(validLib, "fake-elf-binary");
         List<String> diagnostics = new ArrayList<>();
 
-        Path resolved = NativeLoader.resolve(platform, null, tempDir, validLib.toString(), null, false, true, false, diagnostics);
+        Path resolved = NativeLoader.resolve(platform, null, tempDir, validLib.toString(), null, false, true, false, null, diagnostics);
         assertEquals(validLib.toAbsolutePath(), resolved);
         assertTrue(diagnostics.get(0).contains("Stage 1"));
     }
@@ -125,7 +125,7 @@ class NativeLoaderTest {
         cl.put(platform.checksumResourcePath(), (sha256 + "\n").getBytes(StandardCharsets.UTF_8));
 
         List<String> diagnostics = new ArrayList<>();
-        Path resolved = NativeLoader.resolve(platform, cl, tempDir, null, null, false, true, false, diagnostics);
+        Path resolved = NativeLoader.resolve(platform, cl, tempDir, null, null, false, true, false, null, diagnostics);
 
         assertNotNull(resolved);
         assertTrue(Files.isRegularFile(resolved));
@@ -134,7 +134,7 @@ class NativeLoaderTest {
 
         // Second call: cache hit fast path without re-extraction
         List<String> diag2 = new ArrayList<>();
-        Path resolved2 = NativeLoader.resolve(platform, cl, tempDir, null, null, false, true, false, diag2);
+        Path resolved2 = NativeLoader.resolve(platform, cl, tempDir, null, null, false, true, false, null, diag2);
         assertEquals(resolved, resolved2);
     }
 
@@ -150,7 +150,7 @@ class NativeLoaderTest {
 
         List<String> diagnostics = new ArrayList<>();
         UnsatisfiedLinkError err = assertThrows(UnsatisfiedLinkError.class, () ->
-                NativeLoader.resolve(platform, cl, tempDir, null, null, false, true, false, diagnostics));
+                NativeLoader.resolve(platform, cl, tempDir, null, null, false, true, false, null, diagnostics));
 
         assertTrue(err.getMessage().contains("checksum mismatch"), err.getMessage());
     }
@@ -186,7 +186,7 @@ class NativeLoaderTest {
             String urlTemplate = "http://127.0.0.1:" + port + "/release/hc4j-{version}-{classifier}.jar";
 
             List<String> diagnostics = new ArrayList<>();
-            Path resolved = NativeLoader.resolve(platform, null, tempDir, null, urlTemplate, true, true, false, diagnostics);
+            Path resolved = NativeLoader.resolve(platform, null, tempDir, null, urlTemplate, true, true, false, null, diagnostics);
 
             assertNotNull(resolved);
             assertTrue(Files.isRegularFile(resolved));
@@ -195,7 +195,7 @@ class NativeLoaderTest {
 
             // Second load: should hit cache with 0 additional downloads
             List<String> diag2 = new ArrayList<>();
-            Path resolved2 = NativeLoader.resolve(platform, null, tempDir, null, urlTemplate, true, true, false, diag2);
+            Path resolved2 = NativeLoader.resolve(platform, null, tempDir, null, urlTemplate, true, true, false, null, diag2);
             assertEquals(resolved, resolved2);
             assertEquals(1, requestCount.get(), "Cache hit must not make another HTTP request");
         } finally {
@@ -232,7 +232,7 @@ class NativeLoaderTest {
 
             List<String> diagnostics = new ArrayList<>();
             UnsatisfiedLinkError err = assertThrows(UnsatisfiedLinkError.class, () ->
-                    NativeLoader.resolve(platform, null, tempDir, null, urlTemplate, true, true, false, diagnostics));
+                    NativeLoader.resolve(platform, null, tempDir, null, urlTemplate, true, true, false, null, diagnostics));
 
             assertTrue(err.getMessage().contains("SHA-256 mismatch") || err.getMessage().contains("Could not load HC4J native library"), err.getMessage());
         } finally {
@@ -260,7 +260,7 @@ class NativeLoaderTest {
 
             List<String> diagnostics = new ArrayList<>();
             UnsatisfiedLinkError err = assertThrows(UnsatisfiedLinkError.class, () ->
-                    NativeLoader.resolve(platform, null, tempDir, null, urlTemplate, false, true, false, diagnostics));
+                    NativeLoader.resolve(platform, null, tempDir, null, urlTemplate, false, true, false, null, diagnostics));
 
             assertEquals(0, requestCount.get(), "Disabled download must not make HTTP requests");
             assertTrue(err.getMessage().contains("-Dhc4j.native.download=false"), err.getMessage());
@@ -290,7 +290,7 @@ class NativeLoaderTest {
             List<String> diagnostics = new ArrayList<>();
             // downloadEnabled = null (default), no pinned checksum
             UnsatisfiedLinkError err = assertThrows(UnsatisfiedLinkError.class, () ->
-                    NativeLoader.resolve(platform, null, tempDir, null, urlTemplate, null, true, false, diagnostics));
+                    NativeLoader.resolve(platform, null, tempDir, null, urlTemplate, null, true, false, null, diagnostics));
 
             assertEquals(0, requestCount.get(), "Default unpinned mode must not make HTTP requests");
             assertTrue(err.getMessage().contains("no pinned release checksum in JAR; set -Dhc4j.native.download=true to allow unpinned download"),
@@ -329,7 +329,7 @@ class NativeLoaderTest {
 
             List<String> diagnostics = new ArrayList<>();
             // downloadEnabled = null (default), but pinned checksum present in JAR!
-            Path resolved = NativeLoader.resolve(platform, cl, tempDir, null, urlTemplate, null, true, false, diagnostics);
+            Path resolved = NativeLoader.resolve(platform, cl, tempDir, null, urlTemplate, null, true, false, null, diagnostics);
 
             assertNotNull(resolved);
             assertTrue(Files.isRegularFile(resolved));
@@ -378,7 +378,7 @@ class NativeLoaderTest {
 
             List<String> diagnostics = new ArrayList<>();
             UnsatisfiedLinkError err = assertThrows(UnsatisfiedLinkError.class, () ->
-                    NativeLoader.resolve(platform, cl, tempDir, null, urlTemplate, null, true, false, diagnostics));
+                    NativeLoader.resolve(platform, cl, tempDir, null, urlTemplate, null, true, false, null, diagnostics));
 
             assertTrue(err.getMessage().contains("mismatch against JAR pinned digest") || err.getMessage().contains("Could not load HC4J native library"),
                     err.getMessage());

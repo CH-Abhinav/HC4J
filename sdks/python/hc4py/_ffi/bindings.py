@@ -105,7 +105,7 @@ def bind_all(lib: ctypes.CDLL) -> None:
         ("dispatch_matmul_f32_f16", [u64, u64, u64, u32, u32, u32, u32], i32),
         ("dispatch_transpose_f32", [u64, u64, u32, u32], i32),
         ("hc4j_matmul_plan", [u32, u32, u32, u32], i32),
-        # 8. Neural Networks, Reductions & Fused Kernels (17 symbols)
+        # 8. Neural Networks, Reductions & Fused Kernels (18 symbols)
         ("dispatch_activation_f32", [*un_f32, u32, u32], i32),
         ("dispatch_softmax_rows_f32", [u64, u64, u32, u32, u32], i32),
         ("dispatch_layernorm_rows_f32", [u64, u64, u64, u64, u32, u32, u32], i32),
@@ -113,6 +113,7 @@ def bind_all(lib: ctypes.CDLL) -> None:
         ("dispatch_cross_entropy_rows", [u64, u64, u64, u32, u32], i32),
         ("dispatch_add_row_bias_f32", [u64, u64, u64, u32, u32], i32),
         ("dispatch_kv_cache_append_f32", [u64, u64, u32, u32, u32, u32, u32], i32),
+        ("dispatch_gqa_decode_attn_f32", [u64, u64, u64, u64, u32, u32, u32, u32, u32, u32], i32),
         ("dispatch_embedding", [u64, u64, u64, u32, u32, u32, u32], i32),
         ("dispatch_rope_f32", [u64, u64, u32, u32, u32, u32, u32, u32], i32),
         ("dispatch_reduce_f32", [u64, u64, u64, u32], i32),

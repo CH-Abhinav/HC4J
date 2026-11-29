@@ -432,4 +432,68 @@ class F16AndTransformerOpsTest {
         var statsAfter = Engine.memoryStats();
         assertEquals(statsBefore.tensorsDevice(), statsAfter.tensorsDevice());
     }
+
+    @Test
+    @DisplayName("Nn.gqaDecodeAttention matches exact f64 reference for both [1,H,D] and [H,D] queries")
+    void testGqaDecodeAttentionMatchesReference() {
+        int numHeads = 6;
+        int numKvHeads = 2;
+        int maxSeqLen = 32;
+        int totalLen = 11;
+        int headDim = 16;
+        float scale = (float) (1.0 / Math.sqrt(headDim));
+
+        float[] qData = new float[numHeads * headDim];
+        float[] kData = new float[numKvHeads * maxSeqLen * headDim];
+        float[] vData = new float[numKvHeads * maxSeqLen * headDim];
+        for (int i = 0; i < qData.length; i++) qData[i] = ((i % 11) - 5) * 0.1f;
+        for (int i = 0; i < kData.length; i++) kData[i] = ((i % 13) - 6) * 0.08f;
+        for (int i = 0; i < vData.length; i++) vData[i] = ((i % 17) - 8) * 0.07f;
+
+        var before = Engine.memoryStats();
+        try (Tensor q3 = Tensor.fromArray(qData, 1, numHeads, headDim);
+             Tensor q2 = Tensor.fromArray(qData, numHeads, headDim);
+             Tensor kCache = Tensor.fromArray(kData, numKvHeads, maxSeqLen, headDim);
+             Tensor vCache = Tensor.fromArray(vData, numKvHeads, maxSeqLen, headDim);
+             Tensor out3 = Nn.gqaDecodeAttention(q3, kCache, vCache, totalLen, scale);
+             Tensor out2 = Nn.gqaDecodeAttention(q2, kCache, vCache, totalLen, scale)) {
+
+            assertArrayEquals(new int[]{1, numHeads * headDim}, out3.getShape());
+            assertArrayEquals(new int[]{numHeads, headDim}, out2.getShape());
+
+            float[] got3 = out3.toFloatArray();
+            float[] got2 = out2.toFloatArray();
+            assertArrayEquals(got3, got2, 1e-6f);
+
+            int groupSize = numHeads / numKvHeads;
+            for (int h = 0; h < numHeads; h++) {
+                int kvH = h / groupSize;
+                double[] scores = new double[totalLen];
+                double mH = Double.NEGATIVE_INFINITY;
+                for (int t = 0; t < totalLen; t++) {
+                    double dot = 0.0;
+                    for (int d = 0; d < headDim; d++) {
+                        dot += (double) qData[h * headDim + d] * kData[(kvH * maxSeqLen + t) * headDim + d];
+                    }
+                    scores[t] = dot * scale;
+                    if (scores[t] > mH) mH = scores[t];
+                }
+                double lH = 0.0;
+                double[] w = new double[totalLen];
+                for (int t = 0; t < totalLen; t++) {
+                    w[t] = Math.exp(scores[t] - mH);
+                    lH += w[t];
+                }
+                for (int d = 0; d < headDim; d++) {
+                    double acc = 0.0;
+                    for (int t = 0; t < totalLen; t++) {
+                        acc += (w[t] / lH) * vData[(kvH * maxSeqLen + t) * headDim + d];
+                    }
+                    assertEquals((float) acc, got3[h * headDim + d], 1e-4f, "h=" + h + " d=" + d);
+                }
+            }
+        }
+        var after = Engine.memoryStats();
+        assertEquals(before.tensorsDevice(), after.tensorsDevice());
+    }
 }

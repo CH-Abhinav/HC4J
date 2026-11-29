@@ -24,8 +24,9 @@ mod shim {
         run_maximum, run_minimum, run_neg_f32, run_pow_f32, run_round_f32, run_rsqrt_f32, run_trig_op, run_where,
     };
     use crate::kernels::nn::{
-        run_activation_f32, run_cross_entropy_rows, run_embedding, run_kv_cache_append_f32, run_layernorm_rows_f32,
-        run_rmsnorm_rows_f32, run_rope_f32, run_row_bias, run_softmax_rows_f32,
+        run_activation_f32, run_cross_entropy_rows, run_embedding, run_gqa_decode_attn_f32,
+        run_kv_cache_append_f32, run_layernorm_rows_f32, run_rmsnorm_rows_f32, run_rope_f32,
+        run_row_bias, run_softmax_rows_f32,
     };
     use crate::kernels::reduce::{
         Load, ReduceOp, run_axis_argmax, run_axis_reduce_f32, run_full, run_row_argmax, run_rows,
@@ -274,6 +275,33 @@ mod shim {
     }
     pub fn dispatch_kv_cache_append_f32(src: u64, cache: u64, h: u32, max_s: u32, d: u32, s: u32, pos: u32) -> i32 {
         ffi_guard("kv_cache", || run_kv_cache_append_f32(src, cache, h, max_s, d, s, pos))
+    }
+    pub fn dispatch_gqa_decode_attn_f32(
+        q: u64,
+        k_cache: u64,
+        v_cache: u64,
+        out: u64,
+        num_heads: u32,
+        num_kv_heads: u32,
+        max_seq_len: u32,
+        total_len: u32,
+        head_dim: u32,
+        scale_bits: u32,
+    ) -> i32 {
+        ffi_guard("gqa_decode_attn", || {
+            run_gqa_decode_attn_f32(
+                q,
+                k_cache,
+                v_cache,
+                out,
+                num_heads,
+                num_kv_heads,
+                max_seq_len,
+                total_len,
+                head_dim,
+                scale_bits,
+            )
+        })
     }
     pub fn dispatch_embedding(t: u64, idx: u64, out: u64, v: u32, h: u32, n: u32, f16: u32) -> i32 {
         ffi_guard("embedding", || run_embedding(t, idx, out, v, h, n, f16 != 0))
@@ -2153,6 +2181,172 @@ fn bounded_chunked_and_consecutive_uploads_match_exact_readback() {
         let got = download(id, chunk_elems);
         assert_eq!(got, expected, "8 MiB consecutive upload #{t} readback mismatch");
         free(id);
+    }
+}
+
+#[test]
+fn vec4_f16_gemv_and_llm_shapes_match_cpu() {
+    let Some(_gpu) = gpu() else { return };
+
+    // Exercises: k % 8 != 0 fallback (66), and Qwen2.5-1.5B MLP/proj LLM shapes (1536 x 8960 & 8960 x 1536)
+    for (n, k) in [(17u32, 66u32), (8960u32, 1536u32), (1536u32, 8960u32)] {
+        // Exact binary fractions in FP16 so quantization error is zero
+        let a_data: Vec<f32> = (0..k as usize).map(|i| ((i % 13) as f32) * 0.03125 - 0.1875).collect();
+        let b_data: Vec<f32> = (0..(n as usize) * (k as usize))
+            .map(|i| (((i * 7 + 3) % 15) as f32) * 0.03125 - 0.21875)
+            .collect();
+
+        let id_a = upload(&a_data);
+        let id_b_f32 = upload(&b_data);
+        let id_b_f16 = hc4j_gpu_alloc_bytes((u64::from(n) * u64::from(k) * 2 + 3) & !3, 1);
+        assert_eq!(
+            dispatch_cast_f32_to_f16(id_b_f32, id_b_f16, u64::from(n) * u64::from(k)),
+            0
+        );
+
+        let id_out = hc4j_gpu_alloc(n as usize);
+        assert_eq!(
+            dispatch_matmul_f32_f16(id_a, id_b_f16, id_out, 1, n, k, FLAG_TRANS_B),
+            0
+        );
+
+        let got = download(id_out, n as usize);
+        for (row, &got_val) in got.iter().enumerate() {
+            let base = row * (k as usize);
+            let mut expected = 0.0f64;
+            for p in 0..k as usize {
+                expected += (a_data[p] as f64) * (b_data[base + p] as f64);
+            }
+            let diff = ((got_val as f64) - expected).abs();
+            assert!(
+                diff <= 1e-2,
+                "f16 GEMV (n={n}, k={k}) mismatch at row {row}: expected {expected}, got {got_val}"
+            );
+        }
+
+        free(id_a);
+        free(id_b_f32);
+        free(id_b_f16);
+        free(id_out);
+    }
+}
+
+#[test]
+fn gqa_decode_attn_mha_and_gqa_match_f64_reference() {
+    let Some(_gpu) = gpu() else { return };
+
+    // Case 1: GQA with total_len < max_seq_len (max_seq_len=512, total_len=41, head_dim=128, H=12, KV_H=2)
+    // Case 2: MHA with total_len > 256 (multi-tile Pass 2: max_seq_len=300, total_len=270, head_dim=64, H=4, KV_H=4)
+    for (num_heads, num_kv_heads, max_seq_len, total_len, head_dim) in [
+        (12u32, 2u32, 512u32, 41u32, 128u32),
+        (4u32, 4u32, 300u32, 270u32, 64u32),
+    ] {
+        let scale = 1.0f32 / (head_dim as f32).sqrt();
+        let q_len = (num_heads * head_dim) as usize;
+        let kv_len = (num_kv_heads * max_seq_len * head_dim) as usize;
+
+        let q_data: Vec<f32> = (0..q_len).map(|i| ((i % 19) as f32 - 9.0) * 0.1).collect();
+        let k_data: Vec<f32> = (0..kv_len).map(|i| ((i % 23) as f32 - 11.0) * 0.08).collect();
+        let v_data: Vec<f32> = (0..kv_len).map(|i| ((i % 29) as f32 - 14.0) * 0.07).collect();
+
+        let id_q = upload(&q_data);
+        let id_k = upload(&k_data);
+        let id_v = upload(&v_data);
+        let id_out = hc4j_gpu_alloc(q_len);
+
+        assert_eq!(
+            dispatch_gqa_decode_attn_f32(
+                id_q,
+                id_k,
+                id_v,
+                id_out,
+                num_heads,
+                num_kv_heads,
+                max_seq_len,
+                total_len,
+                head_dim,
+                scale.to_bits(),
+            ),
+            0
+        );
+
+        // Bounds & aliasing validation guards
+        assert_ne!(
+            dispatch_gqa_decode_attn_f32(
+                id_q,
+                id_k,
+                id_v,
+                id_out,
+                num_heads,
+                num_kv_heads,
+                max_seq_len,
+                max_seq_len + 1,
+                head_dim,
+                scale.to_bits(),
+            ),
+            0
+        );
+        assert_ne!(
+            dispatch_gqa_decode_attn_f32(
+                id_q,
+                id_k,
+                id_v,
+                id_q,
+                num_heads,
+                num_kv_heads,
+                max_seq_len,
+                total_len,
+                head_dim,
+                scale.to_bits(),
+            ),
+            0
+        );
+
+        let got = download(id_out, q_len);
+        let group_size = (num_heads / num_kv_heads) as usize;
+        for h in 0..num_heads as usize {
+            let kv_h = h / group_size;
+            let mut scores = Vec::with_capacity(total_len as usize);
+            let mut m_h = f64::NEG_INFINITY;
+            for t in 0..total_len as usize {
+                let k_base = (kv_h * (max_seq_len as usize) + t) * (head_dim as usize);
+                let mut dot = 0.0f64;
+                for d in 0..head_dim as usize {
+                    dot += (q_data[h * (head_dim as usize) + d] as f64) * (k_data[k_base + d] as f64);
+                }
+                let s = dot * (scale as f64);
+                if s > m_h {
+                    m_h = s;
+                }
+                scores.push(s);
+            }
+            let mut l_h = 0.0f64;
+            let mut weights = Vec::with_capacity(total_len as usize);
+            for s in scores {
+                let w = (s - m_h).exp();
+                l_h += w;
+                weights.push(w);
+            }
+            for d in 0..head_dim as usize {
+                let mut acc = 0.0f64;
+                for (t, &w) in weights.iter().enumerate() {
+                    let v_idx = (kv_h * (max_seq_len as usize) + t) * (head_dim as usize) + d;
+                    acc += (w / l_h) * (v_data[v_idx] as f64);
+                }
+                let idx = h * (head_dim as usize) + d;
+                let diff = ((got[idx] as f64) - acc).abs();
+                assert!(
+                    diff <= 1e-4,
+                    "GQA decode mismatch (H={num_heads}, KV_H={num_kv_heads}, T={total_len}, D={head_dim}) at ({h},{d}): expected {acc}, got {}",
+                    got[idx]
+                );
+            }
+        }
+
+        free(id_q);
+        free(id_k);
+        free(id_v);
+        free(id_out);
     }
 }
 

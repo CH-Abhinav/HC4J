@@ -358,4 +358,22 @@ public final class Nn {
     public static void kvCacheAppend(Tensor cache, Tensor newValues, int posOffset) {
         TransformerOps.kvCacheAppend(cache, newValues, posOffset);
     }
+
+    /**
+     * Executes single-token GQA/MHA decode attention directly against pre-allocated VRAM KV caches
+     * {@code [numKvHeads, maxSeqLen, headDim]} up to {@code totalLen} tokens without KV slicing or expansion.
+     *
+     * @param q        query tensor of shape {@code [1, numHeads, headDim]} or {@code [numHeads, headDim]}
+     * @param kCache   key cache tensor of shape {@code [numKvHeads, maxSeqLen, headDim]}
+     * @param vCache   value cache tensor of shape {@code [numKvHeads, maxSeqLen, headDim]}
+     * @param totalLen active sequence length in the cache ({@code 1 <= totalLen <= maxSeqLen})
+     * @param scale    attention scaling factor (typically {@code 1 / sqrt(headDim)})
+     * @return attention context tensor of shape {@code [1, numHeads * headDim]} for 3-D {@code q} or
+     *         {@code [numHeads, headDim]} for 2-D {@code q}
+     * @throws NullPointerException     if any tensor is null
+     * @throws IllegalArgumentException if shapes, dtypes, or bounds are invalid
+     */
+    public static Tensor gqaDecodeAttention(Tensor q, Tensor kCache, Tensor vCache, int totalLen, float scale) {
+        return TransformerOps.gqaDecodeAttention(q, kCache, vCache, totalLen, scale);
+    }
 }

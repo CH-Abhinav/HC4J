@@ -7,7 +7,10 @@ use naga::valid::{Capabilities, ValidationFlags, Validator};
 use crate::kernels::elementwise::{COPY_STRIDED_WGSL, generate_unary_shader, generate_unary_shader_with};
 use crate::kernels::fusion::{self, op};
 use crate::kernels::linalg::batched::BATCHED_TILED16_WGSL;
-use crate::kernels::linalg::f16_matmul::{MATMUL_F32_F16_GEMV_TRANS_B_WGSL, MATMUL_F32_F16_TILED16_WGSL};
+use crate::kernels::linalg::f16_matmul::{
+    MATMUL_F32_F16_GEMV_TRANS_B_VEC4_SG_WGSL, MATMUL_F32_F16_GEMV_TRANS_B_VEC4_WGSL,
+    MATMUL_F32_F16_GEMV_TRANS_B_WGSL, MATMUL_F32_F16_TILED16_WGSL,
+};
 use crate::kernels::linalg::matmul::{
     TILE_64, TILE_128, TILED16_WGSL, TRANSPOSE_WGSL, gemv_cols_wgsl, gemv_rows_wgsl, register_kernel_wgsl,
 };
@@ -276,12 +279,24 @@ fn f16_and_transformer_shaders() {
     validate("embedding_f32", crate::kernels::nn::embedding::EMBEDDING_F32_WGSL);
     validate("rope_f32", crate::kernels::nn::rope::ROPE_F32_WGSL);
     validate("kv_cache_append_f32", crate::kernels::nn::kv_cache::KV_CACHE_APPEND_F32_WGSL);
+    validate("gqa_decode_attn_f32", crate::kernels::nn::gqa_decode_attn::GQA_DECODE_ATTN_F32_WGSL);
 
     // Portable f16 shaders use standard WGSL 1.0 pack2x16float/unpack2x16float (no `enable f16;`):
     let f16_in_f32 = Capabilities::SHADER_FLOAT16_IN_FLOAT32;
     validate_with("cast_f32_to_f16", CAST_F32_TO_F16_WGSL, f16_in_f32);
     validate_with("cast_f16_to_f32", CAST_F16_TO_F32_WGSL, f16_in_f32);
     validate_with("matmul_f32_f16_gemv_trans_b", MATMUL_F32_F16_GEMV_TRANS_B_WGSL, f16_in_f32);
+    validate_with("matmul_f32_f16_gemv_trans_b_vec4", MATMUL_F32_F16_GEMV_TRANS_B_VEC4_WGSL, f16_in_f32);
+    validate_with(
+        "matmul_f32_f16_gemv_trans_b_vec4_sg",
+        MATMUL_F32_F16_GEMV_TRANS_B_VEC4_SG_WGSL,
+        f16_in_f32 | Capabilities::SUBGROUP,
+    );
+    let sg_mod = naga::front::wgsl::parse_str(MATMUL_F32_F16_GEMV_TRANS_B_VEC4_SG_WGSL).unwrap();
+    assert!(
+        Validator::new(ValidationFlags::all(), f16_in_f32).validate(&sg_mod).is_err(),
+        "subgroup f16 vec4 gemv must require Capabilities::SUBGROUP"
+    );
     validate_with("matmul_f32_f16_tiled16", MATMUL_F32_F16_TILED16_WGSL, f16_in_f32);
     validate_with("embedding_f16", crate::kernels::nn::embedding::EMBEDDING_F16_WGSL, f16_in_f32);
 }

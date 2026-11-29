@@ -782,6 +782,62 @@ mod tests {
     }
 
     #[test]
+    fn test_vulkan_p2p_continuous_pipeline_4_rank_multi_slice() {
+        struct SlicesEnvGuard;
+        impl Drop for SlicesEnvGuard {
+            fn drop(&mut self) {
+                unsafe { std::env::remove_var("HC4J_COLLECTIVE_SLICES") };
+            }
+        }
+        let _guard = SlicesEnvGuard;
+
+        let backend = match VulkanP2pBackend::new(4) {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!("Skipping Vulkan test (ICD unavailable): {e}");
+                return;
+            }
+        };
+
+        let len = 1009; // Prime length across 4 ranks
+        let mut bufs = Vec::with_capacity(4);
+        let mut inputs = Vec::with_capacity(4);
+        for r in 0..4usize {
+            let id = backend.alloc(r, len as u64).expect("alloc rank");
+            let data: Vec<f32> = (0..len).map(|i| ((i + r * 37) % 59) as f32 * 0.25 + (r as f32) + 1.0).collect();
+            bufs.push(id);
+            inputs.push(data);
+        }
+
+        let expected: Vec<f32> = (0..len)
+            .map(|i| (0..4usize).map(|r| inputs[r][i]).sum())
+            .collect();
+
+        // Exercise S=1, S=3 (odd), S=4, and S=8 across continuous 2*(k-1)=6 ring rounds
+        for slices in ["1", "3", "4", "8"] {
+            unsafe { std::env::set_var("HC4J_COLLECTIVE_SLICES", slices) };
+            for (r, &buf) in bufs.iter().enumerate() {
+                backend.write(buf, &inputs[r]).expect("write rank");
+            }
+            backend.allreduce_sum(&bufs).expect("allreduce_sum 4-rank continuous");
+            for (r, &buf) in bufs.iter().enumerate() {
+                let mut out = vec![0.0f32; len];
+                backend.read(buf, &mut out).expect("read rank");
+                for (i, (&got_val, &exp_val)) in out.iter().zip(expected.iter()).enumerate() {
+                    assert!(
+                        (got_val - exp_val).abs() < 1e-4,
+                        "slices={slices} rank={r} mismatch at {i}: got {got_val}, expected {exp_val}"
+                    );
+                }
+            }
+        }
+
+        for id in bufs {
+            backend.free(id).expect("free rank");
+        }
+    }
+
+    #[test]
     fn test_vulkan_p2p_direct_vs_copy_reduce_equivalence() {
         struct DirectReduceEnvGuard;
         impl Drop for DirectReduceEnvGuard {

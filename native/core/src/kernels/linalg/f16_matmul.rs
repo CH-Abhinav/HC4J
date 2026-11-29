@@ -65,6 +65,115 @@ fn main(
 }
 "#;
 
+pub const MATMUL_F32_F16_GEMV_TRANS_B_VEC4_WGSL: &str = r#"
+struct Params {
+    params: vec4<u32>,
+}
+
+@group(0) @binding(0) var<storage, read_write> A: array<vec4<f32>>;
+@group(0) @binding(1) var<storage, read_write> B_f16: array<vec4<u32>>;
+@group(0) @binding(2) var<storage, read_write> OUT: array<f32>;
+@group(0) @binding(3) var<uniform> p: Params;
+
+var<workgroup> partial: array<f32, 256>;
+
+@compute @workgroup_size(256)
+fn main(
+    @builtin(workgroup_id) wid: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+    @builtin(num_workgroups) nwg: vec3<u32>,
+) {
+    let N = p.params.y;
+    let K = p.params.z;
+    let wg_idx = wid.x + wid.y * nwg.x;
+    let local_row = lid.x / 32u;
+    let lane = lid.x % 32u;
+    let row = wg_idx * 8u + local_row;
+    let k_octs = K >> 3u;
+
+    var sum = 0.0;
+    if (row < N) {
+        let b_base = row * k_octs;
+        for (var k8 = lane; k8 < k_octs; k8 = k8 + 32u) {
+            let w = B_f16[b_base + k8];
+            let a_lo = A[k8 * 2u];
+            let a_hi = A[k8 * 2u + 1u];
+            let w0 = unpack2x16float(w.x);
+            let w1 = unpack2x16float(w.y);
+            let w2 = unpack2x16float(w.z);
+            let w3 = unpack2x16float(w.w);
+            let w_lo = vec4<f32>(w0.x, w0.y, w1.x, w1.y);
+            let w_hi = vec4<f32>(w2.x, w2.y, w3.x, w3.y);
+            sum = sum + dot(a_lo, w_lo) + dot(a_hi, w_hi);
+        }
+    }
+    partial[lid.x] = sum;
+    workgroupBarrier();
+
+    if (lane < 16u) { partial[lid.x] = partial[lid.x] + partial[lid.x + 16u]; }
+    workgroupBarrier();
+    if (lane < 8u) { partial[lid.x] = partial[lid.x] + partial[lid.x + 8u]; }
+    workgroupBarrier();
+    if (lane < 4u) { partial[lid.x] = partial[lid.x] + partial[lid.x + 4u]; }
+    workgroupBarrier();
+    if (lane < 2u) { partial[lid.x] = partial[lid.x] + partial[lid.x + 2u]; }
+    workgroupBarrier();
+    if (lane < 1u) { partial[lid.x] = partial[lid.x] + partial[lid.x + 1u]; }
+    workgroupBarrier();
+
+    if (lane == 0u && row < N) {
+        OUT[row] = partial[lid.x];
+    }
+}
+"#;
+
+pub const MATMUL_F32_F16_GEMV_TRANS_B_VEC4_SG_WGSL: &str = r#"
+struct Params {
+    params: vec4<u32>,
+}
+
+@group(0) @binding(0) var<storage, read_write> A: array<vec4<f32>>;
+@group(0) @binding(1) var<storage, read_write> B_f16: array<vec4<u32>>;
+@group(0) @binding(2) var<storage, read_write> OUT: array<f32>;
+@group(0) @binding(3) var<uniform> p: Params;
+
+@compute @workgroup_size(256)
+fn main(
+    @builtin(workgroup_id) wid: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+    @builtin(num_workgroups) nwg: vec3<u32>,
+    @builtin(subgroup_invocation_id) sg_lane: u32,
+) {
+    let N = p.params.y;
+    let K = p.params.z;
+    let wg_idx = wid.x + wid.y * nwg.x;
+    let local_row = lid.x / 32u;
+    let row = wg_idx * 8u + local_row;
+    let k_octs = K >> 3u;
+
+    var sum = 0.0;
+    if (row < N) {
+        let b_base = row * k_octs;
+        for (var k8 = sg_lane; k8 < k_octs; k8 = k8 + 32u) {
+            let w = B_f16[b_base + k8];
+            let a_lo = A[k8 * 2u];
+            let a_hi = A[k8 * 2u + 1u];
+            let w0 = unpack2x16float(w.x);
+            let w1 = unpack2x16float(w.y);
+            let w2 = unpack2x16float(w.z);
+            let w3 = unpack2x16float(w.w);
+            let w_lo = vec4<f32>(w0.x, w0.y, w1.x, w1.y);
+            let w_hi = vec4<f32>(w2.x, w2.y, w3.x, w3.y);
+            sum = sum + dot(a_lo, w_lo) + dot(a_hi, w_hi);
+        }
+    }
+    let total = subgroupAdd(sum);
+    if (sg_lane == 0u && row < N) {
+        OUT[row] = total;
+    }
+}
+"#;
+
 pub const MATMUL_F32_F16_TILED16_WGSL: &str = r#"
 struct Params {
     params: vec4<u32>,
@@ -166,13 +275,25 @@ pub fn run_matmul_f32_f16(
 
     let trans_b = (flags & FLAG_TRANS_B) != 0;
     let use_gemv = m == 1 && trans_b && k.is_multiple_of(2);
+    let use_vec4 = use_gemv && k.is_multiple_of(8);
+    let use_sg = use_vec4
+        && engine.features.subgroups
+        && engine.features.subgroup_min_size == 32
+        && engine.features.subgroup_max_size == 32;
 
     let (pipeline_name, shader_source, grid, uniform_params) = if use_gemv {
         let n_wg = n.div_ceil(8);
         let (gx, gy) = grid_2d(n_wg, engine.limits.max_compute_workgroups_per_dimension);
+        let (name, src) = if use_sg {
+            ("matmul_f32_f16_gemv_trans_b_vec4_sg", MATMUL_F32_F16_GEMV_TRANS_B_VEC4_SG_WGSL)
+        } else if use_vec4 {
+            ("matmul_f32_f16_gemv_trans_b_vec4", MATMUL_F32_F16_GEMV_TRANS_B_VEC4_WGSL)
+        } else {
+            ("matmul_f32_f16_gemv_trans_b", MATMUL_F32_F16_GEMV_TRANS_B_WGSL)
+        };
         (
-            "matmul_f32_f16_gemv_trans_b",
-            MATMUL_F32_F16_GEMV_TRANS_B_WGSL,
+            name,
+            src,
             (gx, gy, 1),
             [m, n, k, flags],
         )
