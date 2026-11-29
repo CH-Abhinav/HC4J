@@ -7,6 +7,7 @@
 
 pub mod collective;
 pub mod engine;
+pub mod io;
 pub mod kernels;
 pub mod memory;
 
@@ -27,6 +28,8 @@ pub use collective::planner::{
 pub use engine::EngineStats;
 pub use engine::adapter::AdapterInfoC;
 pub use engine::error::{Hc4jError, Hc4jResult};
+pub use io::gguf::{GgmlType, GgufFile, GgufTensorInfo, GgufValue, GgufWriter};
+pub use kernels::quant::types::QuantType;
 pub use memory::{MemStats, TensorId};
 
 use kernels::linalg::{FLAG_TRANS_A, FLAG_TRANS_B};
@@ -316,6 +319,102 @@ impl Tensor {
     }
 }
 
+/// Reference-counted RAII GPU/tiered block-quantized tensor handle (`Q4_0`, `Q8_0`, `Q4_K`, `Q6_K`).
+/// Automatically frees the underlying [`TensorId`] when the final clone drops.
+#[derive(Debug, Clone)]
+pub struct QuantizedTensor {
+    guard: Arc<TensorGuard>,
+    shape: Vec<usize>,
+    numel: usize,
+    quant_type: QuantType,
+    byte_size: u64,
+}
+
+impl QuantizedTensor {
+    fn validate_quant_shape(qtype: QuantType, shape: &[usize]) -> Hc4jResult<(usize, u64)> {
+        let numel = Tensor::checked_numel(shape)?;
+        let last_dim = *shape
+            .last()
+            .ok_or(Hc4jError::InvalidParam("quantized tensor shape cannot be empty"))?;
+        if !last_dim.is_multiple_of(qtype.block_size()) {
+            return Err(Hc4jError::InvalidParam(
+                "quantized tensor innermost dimension must be divisible by block_size",
+            ));
+        }
+        let byte_size = qtype.byte_size_for_elements(numel as u64)?;
+        Ok((numel, byte_size))
+    }
+
+    /// Uploads raw GGML quantized bytes (`Q4_0`, `Q8_0`, `Q4_K`, or `Q6_K`) into GPU/tiered memory.
+    pub fn from_bytes(bytes: &[u8], qtype: QuantType, shape: &[usize]) -> Hc4jResult<Self> {
+        let (numel, expected_bytes) = Self::validate_quant_shape(qtype, shape)?;
+        if bytes.len() as u64 != expected_bytes {
+            return Err(Hc4jError::InvalidParam(
+                "quantized byte length does not match shape and quant_type",
+            ));
+        }
+        let id = memory::alloc_bytes(expected_bytes, false)?;
+        if let Err(err) = memory::write_bytes(id, bytes) {
+            let _ = memory::free(id);
+            return Err(err);
+        }
+        Ok(Self {
+            guard: Arc::new(TensorGuard { id }),
+            shape: shape.to_vec(),
+            numel,
+            quant_type: qtype,
+            byte_size: expected_bytes,
+        })
+    }
+
+    /// Quantizes `f32` host weights into `qtype` blocks on the CPU and uploads them to GPU/tiered memory.
+    pub fn quantize_from_f32(data: &[f32], qtype: QuantType, shape: &[usize]) -> Hc4jResult<Self> {
+        let (numel, _) = Self::validate_quant_shape(qtype, shape)?;
+        if data.len() != numel {
+            return Err(Hc4jError::InvalidParam("data length does not match shape"));
+        }
+        let encoded = kernels::quant::quantize_row_cpu(qtype, data)?;
+        Self::from_bytes(&encoded, qtype, shape)
+    }
+
+    /// Dequantizes all quantized blocks on the GPU into a new `DType::F32` [`Tensor`].
+    pub fn dequantize(&self) -> Hc4jResult<Tensor> {
+        let out = Tensor::uninit(&self.shape, DType::F32)?;
+        kernels::quant::run_dequantize_f32(
+            self.id(),
+            out.id(),
+            self.numel as u64,
+            self.quant_type as u32,
+        )?;
+        Ok(out)
+    }
+
+    pub fn id(&self) -> TensorId {
+        self.guard.id
+    }
+
+    pub fn shape(&self) -> &[usize] {
+        &self.shape
+    }
+
+    pub fn numel(&self) -> usize {
+        self.numel
+    }
+
+    pub fn quant_type(&self) -> QuantType {
+        self.quant_type
+    }
+
+    pub fn byte_size(&self) -> u64 {
+        self.byte_size
+    }
+
+    /// Queries the current residency tier (`0 = VRAM`, `1 = Host RAM`, `2 = Disk`).
+    pub fn residency(&self) -> Hc4jResult<i32> {
+        memory::residency(self.id())
+    }
+}
+
 /// Safe linear algebra operations (`GEMM`, `GEMV`, mixed `f32 x f16`, `transpose`).
 pub struct Linalg;
 
@@ -386,6 +485,57 @@ impl Linalg {
         let cols = u32::try_from(a.shape[1]).map_err(|_| Hc4jError::InvalidParam("cols exceeds u32"))?;
         let out = Tensor::uninit(&[a.shape[1], a.shape[0]], DType::F32)?;
         kernels::linalg::run_transpose(a.id(), out.id(), rows, cols)?;
+        Ok(out)
+    }
+
+    /// Computes fused quantized matrix multiplication `C = A @ dequant(B)^T` with on-the-fly
+    /// dequantization (`A` is `F32` `[K]` or `[..., M, K]`, `b_transposed` is quantized `[N, K]`).
+    pub fn matmul_quantized(a: &Tensor, b_transposed: &QuantizedTensor) -> Hc4jResult<Tensor> {
+        if a.dtype != DType::F32 {
+            return Err(Hc4jError::InvalidParam("matmul_quantized left operand must be F32"));
+        }
+        if b_transposed.shape.len() != 2 {
+            return Err(Hc4jError::InvalidParam(
+                "matmul_quantized right operand must be 2-D [N, K]",
+            ));
+        }
+        let n = b_transposed.shape[0];
+        let k = b_transposed.shape[1];
+        let (m, out_shape) = if a.shape.len() == 1 {
+            if a.shape[0] != k {
+                return Err(Hc4jError::InvalidParam("matmul_quantized inner K dimension mismatch"));
+            }
+            (1usize, vec![n])
+        } else {
+            let ka = *a.shape.last().unwrap_or(&0);
+            if ka != k {
+                return Err(Hc4jError::InvalidParam("matmul_quantized inner K dimension mismatch"));
+            }
+            let m = a.shape[..a.shape.len() - 1]
+                .iter()
+                .try_fold(1usize, |acc, &d| acc.checked_mul(d))
+                .ok_or(Hc4jError::InvalidParam("leading M dimension overflows usize"))?;
+            let mut s = a.shape.clone();
+            if let Some(last) = s.last_mut() {
+                *last = n;
+            }
+            (m, s)
+        };
+
+        let m_u32 = u32::try_from(m).map_err(|_| Hc4jError::InvalidParam("M exceeds u32"))?;
+        let n_u32 = u32::try_from(n).map_err(|_| Hc4jError::InvalidParam("N exceeds u32"))?;
+        let k_u32 = u32::try_from(k).map_err(|_| Hc4jError::InvalidParam("K exceeds u32"))?;
+
+        let out = Tensor::uninit(&out_shape, DType::F32)?;
+        kernels::quant::run_matmul_f32_quant(
+            a.id(),
+            b_transposed.id(),
+            out.id(),
+            m_u32,
+            n_u32,
+            k_u32,
+            b_transposed.quant_type as u32,
+        )?;
         Ok(out)
     }
 }
@@ -488,6 +638,32 @@ impl Nn {
         let num_tokens = u32::try_from(indices.numel).map_err(|_| Hc4jError::InvalidParam("tokens exceed u32"))?;
         let out = Tensor::uninit(&[indices.numel, table.shape[1]], DType::F32)?;
         kernels::nn::run_embedding(table.id(), indices.id(), out.id(), vocab, hidden, num_tokens, is_f16)?;
+        Ok(out)
+    }
+
+    /// Fused quantized token embedding lookup (`table` is 2-D `[vocab, hidden]` quantized, `token_ids` is `I32`).
+    pub fn embedding_quantized(table: &QuantizedTensor, token_ids: &Tensor) -> Hc4jResult<Tensor> {
+        if table.shape.len() != 2 || token_ids.dtype != DType::I32 {
+            return Err(Hc4jError::InvalidParam(
+                "embedding_quantized expects 2-D quantized table and I32 token_ids",
+            ));
+        }
+        let vocab = u32::try_from(table.shape[0]).map_err(|_| Hc4jError::InvalidParam("vocab exceeds u32"))?;
+        let hidden = u32::try_from(table.shape[1]).map_err(|_| Hc4jError::InvalidParam("hidden exceeds u32"))?;
+        let num_tokens =
+            u32::try_from(token_ids.numel).map_err(|_| Hc4jError::InvalidParam("tokens exceed u32"))?;
+        let mut out_shape = token_ids.shape.clone();
+        out_shape.push(table.shape[1]);
+        let out = Tensor::uninit(&out_shape, DType::F32)?;
+        kernels::quant::run_embedding_quant(
+            table.id(),
+            token_ids.id(),
+            out.id(),
+            vocab,
+            hidden,
+            num_tokens,
+            table.quant_type as u32,
+        )?;
         Ok(out)
     }
 

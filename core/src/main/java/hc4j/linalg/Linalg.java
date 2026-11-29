@@ -17,12 +17,14 @@
 package hc4j.linalg;
 
 import hc4j.DType;
+import hc4j.QuantizedTensor;
 import hc4j.Tensor;
 import hc4j.internal.ffi.TensorAccess;
 import hc4j.internal.layout.Dims;
 import hc4j.internal.layout.ValidUtil;
 import hc4j.internal.linalg.F16MatmulOps;
 import hc4j.internal.linalg.MatmulOps;
+import hc4j.internal.linalg.QuantMatmulOps;
 import java.util.Objects;
 
 /**
@@ -136,6 +138,40 @@ public final class Linalg {
      */
     public static Tensor matmulTransposedB(Tensor a, Tensor b, Tensor out) {
         return F16MatmulOps.matmulTransposedB(a, b, out);
+    }
+
+    /**
+     * Fused quantized matrix multiplication {@code a @ dequant(bTransposed)^T} with on-the-fly
+     * dequantization, supporting 1-D {@code [K] -> [N]}, 2-D {@code [M, K] -> [M, N]}, and
+     * 3-D+ {@code [..., M, K] -> [..., M, N]} leading batch flattening.
+     *
+     * @param a left {@code f32} operand
+     * @param bTransposed right 2-D quantized weight matrix {@code [N, K]}
+     * @return result {@code f32} tensor of shape {@code [..., M, N]}
+     */
+    public static Tensor matmulQuantized(Tensor a, QuantizedTensor bTransposed) {
+        Objects.requireNonNull(a, "a");
+        Objects.requireNonNull(bTransposed, "bTransposed");
+        int[] outShape = QuantMatmulOps.quantizedOutputShape(a, bTransposed);
+        Tensor res = Tensor.empty(DType.f32, outShape);
+        try {
+            return QuantMatmulOps.matmulQuantized(a, bTransposed, res);
+        } catch (RuntimeException | Error e) {
+            res.close();
+            throw e;
+        }
+    }
+
+    /**
+     * Fused quantized matrix multiplication {@code a @ dequant(bTransposed)^T} into caller-provided {@code out}.
+     *
+     * @param a left {@code f32} operand
+     * @param bTransposed right 2-D quantized weight matrix {@code [N, K]}
+     * @param out destination {@code f32} tensor
+     * @return {@code out}
+     */
+    public static Tensor matmulQuantized(Tensor a, QuantizedTensor bTransposed, Tensor out) {
+        return QuantMatmulOps.matmulQuantized(a, bTransposed, out);
     }
 
     /**

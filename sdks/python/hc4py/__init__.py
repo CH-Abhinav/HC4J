@@ -5,7 +5,7 @@
 
 from __future__ import annotations
 
-from . import _ffi, collective, dtype, engine, fusion, linalg, math, nn, optimizer, tensor
+from . import _ffi, collective, dtype, engine, fusion, linalg, math, nn, optimizer, quant, tensor
 from ._ffi import (
     DeviceError,
     EngineError,
@@ -35,8 +35,9 @@ from .engine import (
     synchronize,
 )
 from .fusion import FusedExpr
-from .linalg import Kernel, MatmulPlan, matmul, matmul_plan, matmul_transposed_b, transpose
+from .linalg import Kernel, MatmulPlan, matmul, matmul_plan, matmul_quantized, matmul_transposed_b, transpose
 from .nn import Activation, Reduction
+from .quant import QuantType, QuantizedTensor
 from .optimizer import (
     HOST_CPU_RANK,
     DeviceRole,
@@ -80,6 +81,8 @@ __all__ = [
     "MemoryTelemetry",
     "NotFoundError",
     "OutOfMemoryError",
+    "QuantType",
+    "QuantizedTensor",
     "ReadbackError",
     "Reduction",
     "RolePlan",
@@ -107,6 +110,7 @@ __all__ = [
     "math",
     "matmul",
     "matmul_plan",
+    "matmul_quantized",
     "matmul_transposed_b",
     "mem_stats",
     "merge_split_kv",
@@ -114,6 +118,7 @@ __all__ = [
     "optimizer",
     "plan_roles",
     "plan_work",
+    "quant",
     "synchronize",
     "tensor",
     "transpose",

@@ -1,7 +1,7 @@
 # Copyright 2026 Abhinav Chinnala (chinnala.abhinav5@gmail.com)
 # SPDX-License-Identifier: Apache-2.0
 
-"""Verifies 1-to-1 ctypes struct layouts, 113 C-ABI symbol bindings, and hc4j_last_error."""
+"""Verifies 1-to-1 ctypes struct layouts, 116 C-ABI symbol bindings, and hc4j_last_error."""
 
 import ctypes
 import unittest
@@ -29,10 +29,10 @@ from hc4py._ffi import (
 
 
 class FfiLayoutsTest(unittest.TestCase):
-    def test_all_113_symbols_bound_and_resolvable(self) -> None:
+    def test_all_116_symbols_bound_and_resolvable(self) -> None:
         lib = get_library()
-        self.assertEqual(len(BOUND_SYMBOLS), 113)
-        self.assertEqual(len(set(BOUND_SYMBOLS)), 113)
+        self.assertEqual(len(BOUND_SYMBOLS), 116)
+        self.assertEqual(len(set(BOUND_SYMBOLS)), 116)
         for name in BOUND_SYMBOLS:
             fn = getattr(lib, name, None)
             self.assertIsNotNone(fn, f"Missing symbol {name}")

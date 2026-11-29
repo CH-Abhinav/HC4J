@@ -13,6 +13,7 @@ from enum import Enum
 from ._ffi import InvalidParamError, check_status, get_library
 from .dtype import DType
 from .linalg import matmul, matmul_transposed_b
+from .quant import QuantizedTensor
 from .tensor import Tensor, _prepare_contiguous, dispatch_strided_unary, require_contiguous_output, require_same_shape
 
 
@@ -598,3 +599,45 @@ def gqa_decode_attention(q: Tensor, k_cache: Tensor, v_cache: Tensor, total_len:
         except Exception:
             out.close()
             raise
+
+
+def embedding_quantized(table: QuantizedTensor, token_ids: Tensor, out: Tensor | None = None) -> Tensor:
+    """Fused quantized embedding gather for a 2-D :class:`QuantizedTensor` table ``[vocab, hidden]``."""
+    if not isinstance(table, QuantizedTensor):
+        raise InvalidParamError(f"Expected QuantizedTensor, got {type(table).__name__}")
+    table.ensure_open()
+    token_ids.ensure_open()
+    if token_ids.dtype != DType.i32:
+        raise InvalidParamError(f"token_ids must be i32, got {token_ids.dtype.name}")
+    if table.ndim != 2:
+        raise InvalidParamError(f"Quantized embedding table must be 2-D [vocab, hidden], got {table.shape}")
+    vocab_size, hidden_dim = table.shape
+    out_shape = (*token_ids.shape, hidden_dim)
+    dest = out if out is not None else Tensor.empty(out_shape, dtype=DType.f32)
+    try:
+        if dest.dtype != DType.f32 or dest.shape != out_shape:
+            raise InvalidParamError(f"Expected output shape {out_shape} f32")
+        require_contiguous_output(dest)
+        lib = get_library()
+        with ExitStack() as stack:
+            ek = _prepare_contiguous(stack, token_ids)
+            if dest.vram_id in (table.vram_id, ek.vram_id):
+                raise InvalidParamError("embedding_quantized result must not alias operands")
+            check_status(
+                lib.dispatch_embedding_quant(
+                    table.vram_id,
+                    ek.vram_id,
+                    dest.vram_id,
+                    vocab_size,
+                    hidden_dim,
+                    ek.size,
+                    table.quant_type.value,
+                ),
+                "dispatch_embedding_quant",
+                lib,
+            )
+        return dest
+    except Exception:
+        if out is None:
+            dest.close()
+        raise

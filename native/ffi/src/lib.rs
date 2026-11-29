@@ -12,6 +12,7 @@ pub mod math_abi;
 pub mod memory_abi;
 pub mod nn_abi;
 pub mod optimizer_abi;
+pub mod quant_abi;
 
 pub use collective_abi::*;
 pub use engine_abi::*;
@@ -20,6 +21,7 @@ pub use math_abi::*;
 pub use memory_abi::*;
 pub use nn_abi::*;
 pub use optimizer_abi::*;
+pub use quant_abi::*;
 
 #[cfg(test)]
 mod tests {

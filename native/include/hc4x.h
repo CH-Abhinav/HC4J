@@ -83,6 +83,12 @@ extern "C" {
 #define HC4J_DTYPE_F32           1U
 #define HC4J_DTYPE_F16           2U
 
+/* Block quantization formats (dispatch_dequantize_f32, dispatch_matmul_f32_quant, dispatch_embedding_quant) */
+#define HC4X_QUANT_Q4_0          0U
+#define HC4X_QUANT_Q8_0          1U
+#define HC4X_QUANT_Q4_K          2U
+#define HC4X_QUANT_Q6_K          3U
+
 /* Matrix multiplication transpose flags */
 #define HC4J_FLAG_TRANS_A        1U
 #define HC4J_FLAG_TRANS_B        2U
@@ -612,6 +618,17 @@ int32_t hc4j_optimizer_plan_roles(uint32_t device_count, const DeviceProfileC* p
                                   uint32_t tp_allocations_cap, int32_t* out_tp_active_ranks,
                                   uint32_t tp_active_ranks_cap, SplitKvAssignmentC* out_split_kv_assignments,
                                   uint32_t split_kv_cap);
+
+/* ========================================================================= */
+/* 12. Quantized Block Kernels (Q4_0, Q8_0, Q4_K, Q6_K) (3 symbols)          */
+/* ========================================================================= */
+
+int32_t dispatch_dequantize_f32(uint64_t id_quant, uint64_t id_out, uint64_t num_elements, uint32_t quant_type);
+int32_t dispatch_matmul_f32_quant(uint64_t id_a, uint64_t id_b_quant, uint64_t id_out,
+                                  uint32_t m, uint32_t n, uint32_t k, uint32_t quant_type);
+int32_t dispatch_embedding_quant(uint64_t id_table_quant, uint64_t id_indices, uint64_t id_out,
+                                 uint32_t vocab_size, uint32_t hidden_dim, uint32_t num_tokens,
+                                 uint32_t quant_type);
 
 #ifdef __cplusplus
 }

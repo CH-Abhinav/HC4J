@@ -21,6 +21,10 @@ use crate::kernels::math::{
     generate_unary_i32_shader, generate_where_shader,
 };
 use crate::kernels::nn::{Activation, RowOp, row_bias_wgsl};
+use crate::kernels::quant::QuantType;
+use crate::kernels::quant::shaders::{
+    dequantize_f32_wgsl, embedding_quant_wgsl, gemm_tiled16_quant_wgsl, gemv_quant_wgsl,
+};
 use crate::kernels::reduce::{
     Load, ReduceOp, axis_argmax_wgsl, axis_kernel_wgsl, flat_kernel_wgsl, row_argmax_wgsl, row_kernel_wgsl,
 };
@@ -310,6 +314,29 @@ fn f16_and_transformer_shaders() {
         f16_in_f32,
     );
     validate_with("embedding_f16", crate::kernels::nn::embedding::EMBEDDING_F16_WGSL, f16_in_f32);
+}
+
+#[test]
+fn quantized_kernels_portable_and_subgroup_validation() {
+    for qtype in [QuantType::Q4_0, QuantType::Q8_0, QuantType::Q4_K, QuantType::Q6_K] {
+        // Every portable shader MUST validate with Capabilities::empty() (zero f16 / subgroup requirement).
+        validate(&format!("dequantize_f32_{qtype:?}"), &dequantize_f32_wgsl(qtype));
+        validate(&format!("gemv_portable_{qtype:?}"), &gemv_quant_wgsl(qtype, false));
+        validate(&format!("gemm_tiled16_{qtype:?}"), &gemm_tiled16_quant_wgsl(qtype));
+        validate(&format!("embedding_quant_{qtype:?}"), &embedding_quant_wgsl(qtype));
+
+        // Optional subgroup Decode GEMV MUST validate with Capabilities::SUBGROUP
+        // and MUST NOT validate with Capabilities::empty().
+        let sg_src = gemv_quant_wgsl(qtype, true);
+        validate_with(&format!("gemv_subgroup_{qtype:?}"), &sg_src, Capabilities::SUBGROUP);
+        let sg_mod = naga::front::wgsl::parse_str(&sg_src).unwrap();
+        assert!(
+            Validator::new(ValidationFlags::all(), Capabilities::empty())
+                .validate(&sg_mod)
+                .is_err(),
+            "subgroup {qtype:?} gemv must require Capabilities::SUBGROUP"
+        );
+    }
 }
 
 

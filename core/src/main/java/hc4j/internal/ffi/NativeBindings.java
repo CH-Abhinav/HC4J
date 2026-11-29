@@ -221,6 +221,16 @@ public final class NativeBindings {
                 FunctionDescriptor.of(JAVA_INT, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_LONG,
                         JAVA_INT, JAVA_INT, JAVA_INT, JAVA_INT, JAVA_INT, JAVA_INT));
 
+        // Block-quantized kernels (Q4_0, Q8_0, Q4_K, Q6_K)
+        static final MethodHandle DISPATCH_DEQUANTIZE_F32 = bind("dispatch_dequantize_f32",
+                FunctionDescriptor.of(JAVA_INT, JAVA_LONG, JAVA_LONG, JAVA_LONG, JAVA_INT));
+        static final MethodHandle DISPATCH_MATMUL_F32_QUANT = bind("dispatch_matmul_f32_quant",
+                FunctionDescriptor.of(JAVA_INT, JAVA_LONG, JAVA_LONG, JAVA_LONG,
+                        JAVA_INT, JAVA_INT, JAVA_INT, JAVA_INT));
+        static final MethodHandle DISPATCH_EMBEDDING_QUANT = bind("dispatch_embedding_quant",
+                FunctionDescriptor.of(JAVA_INT, JAVA_LONG, JAVA_LONG, JAVA_LONG,
+                        JAVA_INT, JAVA_INT, JAVA_INT, JAVA_INT));
+
         @SuppressWarnings("restricted")
         private static MethodHandle bind(String name, FunctionDescriptor desc) {
             MemorySegment addr = SYMBOLS.find(name).orElseThrow(() -> new UnsatisfiedLinkError(
@@ -458,5 +468,20 @@ public final class NativeBindings {
                                                int totalLen, int headDim, int scaleBits) throws Throwable {
         return (int) Holder.DISPATCH_GQA_DECODE_ATTN_F32.invokeExact(
                 q, kCache, vCache, out, numHeads, numKvHeads, maxSeqLen, totalLen, headDim, scaleBits);
+    }
+
+    public static int dispatchDequantizeF32(long idQuant, long idOut, long numElements, int quantType) throws Throwable {
+        return (int) Holder.DISPATCH_DEQUANTIZE_F32.invokeExact(idQuant, idOut, numElements, quantType);
+    }
+
+    public static int dispatchMatmulF32Quant(long idA, long idBQuant, long idOut,
+                                             int m, int n, int k, int quantType) throws Throwable {
+        return (int) Holder.DISPATCH_MATMUL_F32_QUANT.invokeExact(idA, idBQuant, idOut, m, n, k, quantType);
+    }
+
+    public static int dispatchEmbeddingQuant(long idTableQuant, long idIndices, long idOut,
+                                             int vocabSize, int hiddenDim, int numTokens, int quantType) throws Throwable {
+        return (int) Holder.DISPATCH_EMBEDDING_QUANT.invokeExact(
+                idTableQuant, idIndices, idOut, vocabSize, hiddenDim, numTokens, quantType);
     }
 }

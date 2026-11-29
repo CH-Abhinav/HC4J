@@ -17,12 +17,15 @@
 package hc4j.nn;
 
 import hc4j.DType;
+import hc4j.QuantizedTensor;
 import hc4j.Tensor;
+import hc4j.internal.ffi.QuantizedTensorAccess;
 import hc4j.internal.ffi.TensorAccess;
 import hc4j.internal.layout.Rows;
 import hc4j.internal.layout.ValidUtil;
 import hc4j.internal.nn.ActivationOps;
 import hc4j.internal.nn.NormAndSoftmaxOps;
+import hc4j.internal.nn.QuantEmbeddingOps;
 import hc4j.internal.nn.ReduceOps;
 import hc4j.internal.nn.TransformerOps;
 import hc4j.linalg.Linalg;
@@ -309,6 +312,52 @@ public final class Nn {
      */
     public static Tensor embedding(Tensor table, Tensor tokenIds, Tensor out) {
         return TransformerOps.embedding(table, tokenIds, out);
+    }
+
+    /**
+     * Fused quantized token embedding gather for a 2-D {@link QuantizedTensor} table
+     * ({@code Q4_0}, {@code Q8_0}, {@code Q4_K}, or {@code Q6_K}).
+     * Out-of-bounds token indices produce {@code NaN}.
+     *
+     * @param table 2-D quantized embedding table {@code [vocabSize, hiddenDim]}
+     * @param tokenIds {@code i32} token index tensor
+     * @return newly allocated {@code f32} embedding tensor of shape {@code [..., hiddenDim]}
+     */
+    public static Tensor embeddingQuantized(QuantizedTensor table, Tensor tokenIds) {
+        Objects.requireNonNull(table, "table");
+        Objects.requireNonNull(tokenIds, "tokenIds");
+        QuantizedTensorAccess qAccess = QuantizedTensorAccess.getInstance();
+        TensorAccess tAccess = TensorAccess.getInstance();
+        qAccess.ensureOpen(table);
+        tAccess.ensureOpen(tokenIds);
+        int[] tableShape = qAccess.getShapeUnsafe(table);
+        if (tableShape.length != 2) {
+            throw new IllegalArgumentException(
+                    "Quantized embedding table must be 2-D [vocabSize, hiddenDim], got " + table.dim() + "-D");
+        }
+        int[] tokenShape = tAccess.getShapeUnsafe(tokenIds);
+        int[] outShape = new int[tokenShape.length + 1];
+        System.arraycopy(tokenShape, 0, outShape, 0, tokenShape.length);
+        outShape[tokenShape.length] = tableShape[1];
+        Tensor res = Tensor.empty(DType.f32, outShape);
+        try {
+            return QuantEmbeddingOps.embeddingQuantized(table, tokenIds, res);
+        } catch (RuntimeException | Error e) {
+            res.close();
+            throw e;
+        }
+    }
+
+    /**
+     * Fused quantized token embedding gather into caller-provided {@code out}.
+     *
+     * @param table 2-D quantized embedding table {@code [vocabSize, hiddenDim]}
+     * @param tokenIds {@code i32} token index tensor
+     * @param out destination {@code f32} tensor
+     * @return {@code out}
+     */
+    public static Tensor embeddingQuantized(QuantizedTensor table, Tensor tokenIds, Tensor out) {
+        return QuantEmbeddingOps.embeddingQuantized(table, tokenIds, out);
     }
 
     /**

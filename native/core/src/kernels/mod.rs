@@ -6,6 +6,7 @@ pub mod fusion;
 pub mod linalg;
 pub mod math;
 pub mod nn;
+pub mod quant;
 pub mod reduce;
 
 #[cfg(test)]

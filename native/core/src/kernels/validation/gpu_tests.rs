@@ -2404,4 +2404,169 @@ fn gqa_decode_attn_mha_and_gqa_match_f64_reference() {
     }
 }
 
+#[test]
+fn quantized_kernels_gpu_parity_all_4_formats() {
+    use crate::kernels::quant::dispatch::{
+        run_dequantize_f32, run_embedding_quant, run_matmul_f32_quant, run_matmul_f32_quant_portable,
+    };
+    use crate::kernels::quant::{QuantType, dequantize_row_cpu, quantize_row_cpu};
+
+    let Some(_gpu) = gpu() else { return };
+
+    for qtype in [QuantType::Q4_0, QuantType::Q8_0, QuantType::Q4_K, QuantType::Q6_K] {
+        let code = qtype as u32;
+
+        // 1. GPU dequantize_f32 parity against CPU reference
+        let num_elems = 1024usize;
+        let src_deq: Vec<f32> = (0..num_elems)
+            .map(|i| ((i as f32 * 0.173).sin() + (i as f32 * 0.041).cos()) * 1.8)
+            .collect();
+        let q_bytes = quantize_row_cpu(qtype, &src_deq).unwrap();
+        let mut cpu_deq = vec![0.0f32; num_elems];
+        dequantize_row_cpu(qtype, &q_bytes, &mut cpu_deq).unwrap();
+
+        let id_q = crate::memory::alloc_bytes(q_bytes.len() as u64, false).unwrap();
+        crate::memory::write_bytes(id_q, &q_bytes).unwrap();
+        let id_out = hc4j_gpu_alloc(num_elems);
+        run_dequantize_f32(id_q, id_out, num_elems as u64, code).unwrap();
+        let gpu_deq = download(id_out, num_elems);
+
+        let max_deq_err = cpu_deq
+            .iter()
+            .zip(&gpu_deq)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_deq_err <= 1e-5,
+            "{qtype:?} dequantize_f32 max error {max_deq_err} > 1e-5"
+        );
+        // Aliasing guard
+        assert!(run_dequantize_f32(id_q, id_q, num_elems as u64, code).is_err());
+        free(id_q);
+        free(id_out);
+
+        // 2. Decode GEMV (M=1, N=65, K=512) — test BOTH default (subgroup if available) AND forced portable!
+        let n_dec = 65u32;
+        let k_dim = 512u32;
+        let b_src: Vec<f32> = (0..(n_dec * k_dim) as usize)
+            .map(|i| (((i * 13) % 97) as f32 - 48.0) * 0.025)
+            .collect();
+        let b_bytes = quantize_row_cpu(qtype, &b_src).unwrap();
+        let mut b_deq = vec![0.0f32; (n_dec * k_dim) as usize];
+        dequantize_row_cpu(qtype, &b_bytes, &mut b_deq).unwrap();
+
+        let a_dec: Vec<f32> = (0..k_dim as usize)
+            .map(|i| ((i as f32 * 0.11).cos()) * 0.9)
+            .collect();
+
+        let id_a_dec = upload(&a_dec);
+        let id_b = crate::memory::alloc_bytes(b_bytes.len() as u64, false).unwrap();
+        crate::memory::write_bytes(id_b, &b_bytes).unwrap();
+        let id_out_dec = hc4j_gpu_alloc(n_dec as usize);
+
+        run_matmul_f32_quant(id_a_dec, id_b, id_out_dec, 1, n_dec, k_dim, code).unwrap();
+        let got_dec = download(id_out_dec, n_dec as usize);
+
+        run_matmul_f32_quant_portable(id_a_dec, id_b, id_out_dec, 1, n_dec, k_dim, code).unwrap();
+        let got_dec_portable = download(id_out_dec, n_dec as usize);
+
+        let mut max_gemv_err = 0.0f64;
+        let mut max_gemv_port_err = 0.0f64;
+        for row in 0..n_dec as usize {
+            let mut ref_dot = 0.0f64;
+            for col in 0..k_dim as usize {
+                ref_dot += (a_dec[col] as f64) * (b_deq[row * k_dim as usize + col] as f64);
+            }
+            max_gemv_err = max_gemv_err.max((got_dec[row] as f64 - ref_dot).abs());
+            max_gemv_port_err = max_gemv_port_err.max((got_dec_portable[row] as f64 - ref_dot).abs());
+        }
+        assert!(
+            max_gemv_err <= 1e-3,
+            "{qtype:?} Decode GEMV max error {max_gemv_err} > 1e-3"
+        );
+        assert!(
+            max_gemv_port_err <= 1e-3,
+            "{qtype:?} Portable Decode GEMV max error {max_gemv_port_err} > 1e-3"
+        );
+
+        free(id_a_dec);
+        free(id_out_dec);
+
+        // 3. Prefill GEMM (M=19, N=37, K=512)
+        let m_pre = 19u32;
+        let n_pre = 37u32;
+        let a_pre: Vec<f32> = (0..(m_pre * k_dim) as usize)
+            .map(|i| (((i * 7) % 53) as f32 - 26.0) * 0.03)
+            .collect();
+        let id_a_pre = upload(&a_pre);
+        let id_out_pre = hc4j_gpu_alloc((m_pre * n_pre) as usize);
+
+        run_matmul_f32_quant(id_a_pre, id_b, id_out_pre, m_pre, n_pre, k_dim, code).unwrap();
+        let got_pre = download(id_out_pre, (m_pre * n_pre) as usize);
+
+        let mut max_gemm_err = 0.0f64;
+        for r in 0..m_pre as usize {
+            for c in 0..n_pre as usize {
+                let mut ref_dot = 0.0f64;
+                for kk in 0..k_dim as usize {
+                    ref_dot += (a_pre[r * k_dim as usize + kk] as f64) * (b_deq[c * k_dim as usize + kk] as f64);
+                }
+                let got_val = got_pre[r * n_pre as usize + c] as f64;
+                max_gemm_err = max_gemm_err.max((got_val - ref_dot).abs());
+            }
+        }
+        assert!(
+            max_gemm_err <= 1e-3,
+            "{qtype:?} Prefill GEMM max error {max_gemm_err} > 1e-3"
+        );
+        free(id_a_pre);
+        free(id_b);
+        free(id_out_pre);
+
+        // 4. Quantized Embedding Gather (vocab=16, hidden=256, tokens=[0, 7, 15, -1, 16])
+        let vocab = 16u32;
+        let hidden = 256u32;
+        let table_src: Vec<f32> = (0..(vocab * hidden) as usize)
+            .map(|i| ((i as f32 * 0.07).sin()) * 1.5)
+            .collect();
+        let table_bytes = quantize_row_cpu(qtype, &table_src).unwrap();
+        let mut table_deq = vec![0.0f32; (vocab * hidden) as usize];
+        dequantize_row_cpu(qtype, &table_bytes, &mut table_deq).unwrap();
+
+        let tokens = [0i32, 7, 15, -1, 16];
+        let id_table = crate::memory::alloc_bytes(table_bytes.len() as u64, false).unwrap();
+        crate::memory::write_bytes(id_table, &table_bytes).unwrap();
+        let id_toks = crate::memory::alloc_bytes((tokens.len() * 4) as u64, false).unwrap();
+        crate::memory::write_bytes(id_toks, bytemuck::cast_slice(&tokens)).unwrap();
+        let id_emb_out = hc4j_gpu_alloc(tokens.len() * hidden as usize);
+
+        run_embedding_quant(id_table, id_toks, id_emb_out, vocab, hidden, tokens.len() as u32, code).unwrap();
+        let got_emb = download(id_emb_out, tokens.len() * hidden as usize);
+
+        for (t_idx, &tok) in tokens.iter().enumerate() {
+            let row_slice = &got_emb[t_idx * hidden as usize..(t_idx + 1) * hidden as usize];
+            if tok < 0 || tok >= vocab as i32 {
+                assert!(
+                    row_slice.iter().all(|v| v.is_nan()),
+                    "{qtype:?} OOB token {tok} must produce NaN"
+                );
+            } else {
+                let ref_row = &table_deq[tok as usize * hidden as usize..(tok as usize + 1) * hidden as usize];
+                let max_emb_err = row_slice
+                    .iter()
+                    .zip(ref_row)
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0f32, f32::max);
+                assert!(
+                    max_emb_err <= 1e-5,
+                    "{qtype:?} embedding token {tok} max error {max_emb_err} > 1e-5"
+                );
+            }
+        }
+        free(id_table);
+        free(id_toks);
+        free(id_emb_out);
+    }
+}
+
 

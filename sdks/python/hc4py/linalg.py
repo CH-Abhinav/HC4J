@@ -12,6 +12,7 @@ from enum import Enum
 
 from ._ffi import InvalidParamError, UnsupportedError, check_status, get_library
 from .dtype import DType
+from .quant import QuantizedTensor
 from .tensor import (
     Tensor,
     _prepare_contiguous,
@@ -262,6 +263,54 @@ def matmul_transposed_b(a: Tensor, b: Tensor, out: Tensor | None = None) -> Tens
             else:
                 status = lib.dispatch_matmul_f32_ex(ea.vram_id, eb.vram_id, dest.vram_id, m, n, k, FLAG_TRANS_B)
             check_status(status, "matmul_transposed_b", lib)
+        return dest
+    except Exception:
+        if out is None:
+            dest.close()
+        raise
+
+
+def matmul_quantized(a: Tensor, b_transposed: QuantizedTensor, out: Tensor | None = None) -> Tensor:
+    """Computes fused ``a @ dequant(b_transposed)^T`` for ``a[..., M, K]`` (f32) and 2-D quantized ``b_transposed[N, K]``."""
+    a.ensure_open()
+    if not isinstance(b_transposed, QuantizedTensor):
+        raise InvalidParamError(f"Expected QuantizedTensor, got {type(b_transposed).__name__}")
+    b_transposed.ensure_open()
+    if a.dtype != DType.f32:
+        raise InvalidParamError(f"matmul_quantized left operand must be f32, got {a.dtype.name}")
+    if b_transposed.ndim != 2:
+        raise InvalidParamError(
+            f"matmul_quantized requires 2-D [N, K] quantized weight matrix, got {b_transposed.shape}"
+        )
+    n, k = b_transposed.shape
+    ka = a.shape[-1]
+    if ka != k:
+        raise InvalidParamError(f"Inner dimension mismatch: {ka} vs {k}")
+    m = 1 if a.ndim == 1 else math.prod(a.shape[:-1])
+    out_shape = (n,) if a.ndim == 1 else (*a.shape[:-1], n)
+
+    dest = out if out is not None else Tensor.empty(out_shape, dtype=DType.f32)
+    try:
+        if dest.dtype != DType.f32:
+            raise InvalidParamError("matmul_quantized output must be f32")
+        require_contiguous_output(dest)
+        if dest.shape != out_shape:
+            raise InvalidParamError(f"Expected output shape {out_shape}, got {dest.shape}")
+        lib = get_library()
+        with ExitStack() as stack:
+            ea = _prepare_contiguous(stack, a)
+            if ea.vram_id == dest.vram_id or b_transposed.vram_id == dest.vram_id:
+                raise InvalidParamError("matmul_quantized result must not alias an operand")
+            status = lib.dispatch_matmul_f32_quant(
+                ea.vram_id,
+                b_transposed.vram_id,
+                dest.vram_id,
+                m,
+                n,
+                k,
+                b_transposed.quant_type.value,
+            )
+            check_status(status, "dispatch_matmul_f32_quant", lib)
         return dest
     except Exception:
         if out is None:

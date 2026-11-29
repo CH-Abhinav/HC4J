@@ -1,7 +1,7 @@
 # Copyright 2026 Abhinav Chinnala (chinnala.abhinav5@gmail.com)
 # SPDX-License-Identifier: Apache-2.0
 
-"""Explicit ctypes argtypes/restype bindings for all 112 C-ABI functions in ``native/include/hc4x.h``."""
+"""Explicit ctypes argtypes/restype bindings for all 116 C-ABI functions in ``native/include/hc4x.h``."""
 
 from __future__ import annotations
 
@@ -177,6 +177,10 @@ def bind_all(lib: ctypes.CDLL) -> None:
             ],
             i32,
         ),
+        # 12. Quantized Block Kernels (Q4_0, Q8_0, Q4_K, Q6_K) (3 symbols)
+        ("dispatch_dequantize_f32", [u64, u64, u64, u32], i32),
+        ("dispatch_matmul_f32_quant", [u64, u64, u64, u32, u32, u32, u32], i32),
+        ("dispatch_embedding_quant", [u64, u64, u64, u32, u32, u32, u32], i32),
     ])
 
     BOUND_SYMBOLS.clear()
