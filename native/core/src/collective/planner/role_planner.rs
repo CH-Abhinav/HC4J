@@ -477,6 +477,7 @@ mod tests {
         let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
         let sum_kv: u64 = roles.split_kv_assignments.iter().map(|a| a.kv_tokens).sum();
         assert_eq!(sum_kv, 100_000);
-        assert!(elapsed_ms < 500.0, "24-worker Split-KV bisection took {elapsed_ms:.2} ms");
+        let max_ms = if cfg!(debug_assertions) { 2_500.0 } else { 250.0 };
+        assert!(elapsed_ms < max_ms, "24-worker Split-KV bisection took {elapsed_ms:.2} ms");
     }
 }

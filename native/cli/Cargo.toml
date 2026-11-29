@@ -1,0 +1,15 @@
+[package]
+name = "hc4x-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Standalone zero-CUDA CLI, OpenAI server, and hardware benchmark tool for hc4x"
+
+[[bin]]
+name = "hc4x"
+path = "src/main.rs"
+
+[dependencies]
+hc4rs = { path = "../core" }
+hc4x-llm = { path = "../llm" }

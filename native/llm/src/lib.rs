@@ -18,7 +18,7 @@ use hc4rs::{DType, Engine, Hc4jError, Hc4jResult};
 
 pub use chat::{ChatMessage, ChatRole, ChatTemplate};
 pub use config::{ModelArch, ModelConfig};
-pub use json::JsonValue;
+pub use json::{JsonValue, escape_json_str};
 pub use runner::{GenerationConfig, GenerationStats, LlmRunner};
 pub use safetensors::{SafetensorsDType, SafetensorsReader, SafetensorsTensorInfo, SafetensorsWriter};
 pub use sampler::{Sampler, SamplerConfig};
@@ -109,34 +109,13 @@ pub fn generate_text<F>(
     prompt: &str,
     add_special_tokens: bool,
     cfg: &GenerationConfig,
-    mut on_text: F,
+    on_text: F,
 ) -> Hc4jResult<(String, GenerationStats)>
 where
     F: FnMut(&str) -> bool,
 {
-    let mut local_cfg = cfg.clone();
-    if let Some(eos) = tokenizer.eos_token_id
-        && !local_cfg.stop_token_ids.contains(&eos)
-    {
-        local_cfg.stop_token_ids.push(eos);
-    }
     let prompt_tokens = tokenizer.encode(prompt, add_special_tokens);
-    let mut decoder = StreamDecoder::new();
-    let mut full_text = String::new();
-    let stats = runner.generate(&prompt_tokens, &local_cfg, |tok_id| {
-        let chunk = decoder.push(tokenizer, tok_id, true);
-        if !chunk.is_empty() {
-            full_text.push_str(&chunk);
-            return on_text(&chunk);
-        }
-        true
-    })?;
-    let rem = decoder.flush();
-    if !rem.is_empty() {
-        full_text.push_str(&rem);
-        let _ = on_text(&rem);
-    }
-    Ok((full_text, stats))
+    runner.generate_stream(tokenizer, &prompt_tokens, cfg, &[], on_text)
 }
 
 fn read_hf_chat_template_hint(dir: &Path) -> Option<String> {

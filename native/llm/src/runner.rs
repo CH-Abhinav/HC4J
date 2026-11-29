@@ -16,6 +16,7 @@ use hc4rs::{
 
 use crate::config::ModelConfig;
 use crate::sampler::{Sampler, SamplerConfig};
+use crate::tokenizer::{StreamDecoder, Tokenizer};
 use crate::weights::ModelWeights;
 
 /// Generation parameters for [`LlmRunner::generate`].
@@ -25,6 +26,7 @@ pub struct GenerationConfig {
     pub sampler: SamplerConfig,
     pub stop_token_ids: Vec<u32>,
     pub enable_auto_morph: bool,
+    pub distributed_ranks: Option<u32>,
     pub host_cpu: HostCpuProfile,
 }
 
@@ -35,6 +37,7 @@ impl Default for GenerationConfig {
             sampler: SamplerConfig::default(),
             stop_token_ids: Vec::new(),
             enable_auto_morph: true,
+            distributed_ranks: None,
             host_cpu: HostCpuProfile::disabled(),
         }
     }
@@ -53,6 +56,9 @@ pub struct GenerationStats {
     pub prefill_regime: String,
     pub decode_regime: String,
     pub reclaimed_kv_gpus: u32,
+    pub finish_reason: String,
+    pub live_vram_bytes: u64,
+    pub morph_trace: Vec<String>,
 }
 
 /// 100% GPU stateful Transformer runner with VRAM-resident KV caches.
@@ -109,6 +115,11 @@ impl LlmRunner {
 
     /// Resets sequence position (`cur_pos = 0`) without reallocating VRAM KV caches.
     pub fn reset(&mut self) {
+        self.cur_pos = 0;
+    }
+
+    /// Resets KV-cache cursor cleanly for a new conversation or request.
+    pub fn reset_kv_cache(&mut self) {
         self.cur_pos = 0;
     }
 
@@ -566,8 +577,15 @@ impl LlmRunner {
             }
         }
 
-        let (prefill_regime, decode_regime, reclaimed_kv_gpus) = if cfg.enable_auto_morph
-            && let Ok(coll) = Collective::open(1)
+        let ranks = cfg.distributed_ranks.unwrap_or(1).max(1);
+        let collective = if cfg.enable_auto_morph || cfg.distributed_ranks.is_some() {
+            Collective::open(ranks).ok()
+        } else {
+            None
+        };
+
+        let mut morph_trace = Vec::new();
+        let (prefill_regime, decode_regime, reclaimed_kv_gpus, decode_plan) = if let Some(ref coll) = collective
             && let Ok(profiles) = coll.device_profiles()
             && let Ok(links) = coll.links()
         {
@@ -585,13 +603,32 @@ impl LlmRunner {
                 prompt_tokens.len() + cfg.max_new_tokens.max(1),
                 cfg.host_cpu,
             )?;
+            morph_trace.push(format!(
+                "prefill(seq={}): {} (tp={:.2}ms, gpus={})",
+                prompt_tokens.len(),
+                p_plan.regime,
+                p_plan.estimated_tp_ms,
+                p_plan.tp_plan.active_ranks.len()
+            ));
+            if p_plan.regime != d_plan.regime || d_plan.reclaimed_gpu_count > 0 || ranks > 1 {
+                morph_trace.push(format!(
+                    "decode(kv={}): {} (tp={:.2}ms, attn={:.2}ms, reclaimed_gpus={}, cpu_kv={})",
+                    prompt_tokens.len() + cfg.max_new_tokens.max(1),
+                    d_plan.regime,
+                    d_plan.estimated_tp_ms,
+                    d_plan.estimated_attention_ms,
+                    d_plan.reclaimed_gpu_count,
+                    d_plan.cpu_reclaimed
+                ));
+            }
             (
                 p_plan.regime.to_owned(),
                 d_plan.regime.to_owned(),
                 d_plan.reclaimed_gpu_count,
+                Some(d_plan),
             )
         } else {
-            ("SINGLE_GPU".to_owned(), "SINGLE_GPU".to_owned(), 0)
+            ("SINGLE_GPU".to_owned(), "SINGLE_GPU".to_owned(), 0, None)
         };
 
         let t_prefill = Instant::now();
@@ -602,28 +639,45 @@ impl LlmRunner {
         let mut sampler = Sampler::new(cfg.sampler);
         let mut history: Vec<u32> = prompt_tokens.to_vec();
         let mut generated = Vec::new();
+        let mut finish_reason = "length".to_owned();
 
         let mut next_tok = self.sample_last_row(&prefill_logits, &mut sampler, &history)?;
         let t_decode = Instant::now();
 
+        let use_collective_decode = cfg.distributed_ranks.is_some()
+            && collective.is_some()
+            && decode_plan
+                .as_ref()
+                .is_some_and(|p| p.split_kv_assignments.iter().filter(|a| a.kv_tokens > 0).count() > 1);
+
         for step in 0..cfg.max_new_tokens {
             if stop_ids.contains(&next_tok) {
+                finish_reason = "stop".to_owned();
                 break;
             }
             generated.push(next_tok);
             history.push(next_tok);
-            if !on_token(next_tok) || step + 1 >= cfg.max_new_tokens {
+            if !on_token(next_tok) {
+                finish_reason = "stop".to_owned();
                 break;
             }
-            if self.cur_pos >= self.max_seq_len {
+            if step + 1 >= cfg.max_new_tokens || self.cur_pos >= self.max_seq_len {
+                finish_reason = "length".to_owned();
                 break;
             }
-            let decode_logits = self.forward_token(next_tok, self.cur_pos)?;
+            let decode_logits = if use_collective_decode
+                && let (Some(coll), Some(plan)) = (collective.as_ref(), decode_plan.as_ref())
+            {
+                self.forward_token_collective(next_tok, self.cur_pos, coll, plan)?
+            } else {
+                self.forward_token(next_tok, self.cur_pos)?
+            };
             next_tok = self.sample_last_row(&decode_logits, &mut sampler, &history)?;
         }
 
         self.engine.synchronize()?;
         let decode_ms = t_decode.elapsed().as_secs_f64() * 1000.0;
+        let live_vram_bytes = self.engine.memory_stats().map(|m| m.vram_used).unwrap_or(0);
 
         let prefill_tok_per_sec = if prefill_ms > 0.0 {
             (prompt_tokens.len() as f64) * 1000.0 / prefill_ms
@@ -647,7 +701,106 @@ impl LlmRunner {
             prefill_regime,
             decode_regime,
             reclaimed_kv_gpus,
+            finish_reason,
+            live_vram_bytes,
+            morph_trace,
         })
+    }
+
+    /// Streams valid UTF-8 text chunks via [`StreamDecoder`], honoring optional string `stop_sequences`,
+    /// returning the complete generated string and [`GenerationStats`].
+    pub fn generate_stream<F>(
+        &mut self,
+        tokenizer: &Tokenizer,
+        prompt_tokens: &[u32],
+        cfg: &GenerationConfig,
+        stop_sequences: &[String],
+        mut on_text: F,
+    ) -> Hc4jResult<(String, GenerationStats)>
+    where
+        F: FnMut(&str) -> bool,
+    {
+        let mut local_cfg = cfg.clone();
+        if let Some(eos) = tokenizer.eos_token_id
+            && !local_cfg.stop_token_ids.contains(&eos)
+        {
+            local_cfg.stop_token_ids.push(eos);
+        }
+
+        let max_stop_len = stop_sequences.iter().map(String::len).max().unwrap_or(0);
+        let mut decoder = StreamDecoder::new();
+        let mut pending = String::new();
+        let mut emitted = String::new();
+        let mut stopped_by_seq = false;
+        let mut client_aborted = false;
+
+        let mut stats = self.generate(prompt_tokens, &local_cfg, |tok_id| {
+            let piece = decoder.push(tokenizer, tok_id, true);
+            if piece.is_empty() {
+                return true;
+            }
+            pending.push_str(&piece);
+            if let Some(earliest) = earliest_stop_index(&pending, stop_sequences) {
+                if earliest > 0 {
+                    let safe = &pending[..earliest];
+                    emitted.push_str(safe);
+                    if !on_text(safe) {
+                        client_aborted = true;
+                    }
+                }
+                pending.clear();
+                stopped_by_seq = true;
+                return false;
+            }
+            if max_stop_len == 0 {
+                emitted.push_str(&pending);
+                let keep = on_text(&pending);
+                pending.clear();
+                if !keep {
+                    client_aborted = true;
+                }
+                return keep;
+            }
+            let keep_tail = max_stop_len - 1;
+            if pending.len() > keep_tail {
+                let mut flush_end = pending.len() - keep_tail;
+                while flush_end > 0 && !pending.is_char_boundary(flush_end) {
+                    flush_end -= 1;
+                }
+                if flush_end > 0 {
+                    let safe = pending[..flush_end].to_owned();
+                    pending.drain(..flush_end);
+                    emitted.push_str(&safe);
+                    if !on_text(&safe) {
+                        client_aborted = true;
+                        return false;
+                    }
+                }
+            }
+            true
+        })?;
+
+        if !stopped_by_seq && !client_aborted {
+            let tail = decoder.flush();
+            if !tail.is_empty() {
+                pending.push_str(&tail);
+            }
+            if let Some(earliest) = earliest_stop_index(&pending, stop_sequences) {
+                if earliest > 0 {
+                    let safe = &pending[..earliest];
+                    emitted.push_str(safe);
+                    let _ = on_text(safe);
+                }
+                stopped_by_seq = true;
+            } else if !pending.is_empty() {
+                emitted.push_str(&pending);
+                let _ = on_text(&pending);
+            }
+        }
+        if stopped_by_seq {
+            stats.finish_reason = "stop".to_owned();
+        }
+        Ok((emitted, stats))
     }
 
     fn sample_last_row(
@@ -712,4 +865,12 @@ fn slice_kv_tokens(
         out.extend_from_slice(&src[start..end]);
     }
     out
+}
+
+fn earliest_stop_index(haystack: &str, stops: &[String]) -> Option<usize> {
+    stops
+        .iter()
+        .filter(|s| !s.is_empty())
+        .filter_map(|s| haystack.find(s.as_str()))
+        .min()
 }

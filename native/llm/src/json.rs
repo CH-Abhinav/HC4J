@@ -97,6 +97,13 @@ impl JsonValue {
     }
 }
 
+/// Formats `s` as a quoted, properly escaped JSON string literal.
+pub fn escape_json_str(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    write_escaped_str(s, &mut out);
+    out
+}
+
 fn write_escaped_str(s: &str, out: &mut String) {
     out.push('"');
     for ch in s.chars() {

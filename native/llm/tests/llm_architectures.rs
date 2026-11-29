@@ -1213,7 +1213,7 @@ fn live_local_models_smollm2_and_qwen25_smoke() {
             sampler: SamplerConfig::greedy(),
             stop_token_ids: stop_ids,
             enable_auto_morph: true,
-            host_cpu: HostCpuProfile::disabled(),
+            ..GenerationConfig::default()
         };
         let mut decoder = StreamDecoder::new();
         let mut text = String::new();
