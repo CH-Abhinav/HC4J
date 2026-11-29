@@ -67,6 +67,7 @@ public final class LlamaCli {
         double cpuGflops = DEFAULT_CPU_GFLOPS;
         double cpuRamBwGbps = DEFAULT_CPU_RAM_BW_GBPS;
         boolean ignoreEos = false;
+        boolean warmup = false;
         long seed = System.nanoTime();
 
         for (int i = 0; i < args.length; i++) {
@@ -130,6 +131,7 @@ public final class LlamaCli {
                     }
                 }
                 case "--ignore-eos" -> ignoreEos = true;
+                case "--warmup" -> warmup = true;
                 case "--help", "-h" -> {
                     printUsage();
                     return;
@@ -218,6 +220,15 @@ public final class LlamaCli {
             }
             System.out.println("------------------------------------------------------------------");
 
+            if (warmup) {
+                float[] warmLogits = runner.forward(promptTokens);
+                if (promptTokens.length < effectiveMaxSeqLen) {
+                    int warmTok = LlamaRunner.argmax(warmLogits);
+                    runner.forward(new int[]{warmTok});
+                }
+                runner.reset();
+            }
+
             Random rng = new Random(seed);
             List<Integer> generated = new ArrayList<>(maxNewTokens);
             BpeTokenizer.StreamDecoder streamDecoder = tokenizer != null ? tokenizer.newStreamDecoder() : null;
@@ -259,15 +270,18 @@ public final class LlamaCli {
                 System.out.println();
             }
 
+            double prefillMs = prefillNs / 1e6;
+            double decodeMs = decodeNs / 1e6;
             double prefillTokPerSec = prefillNs > 0 ? promptTokens.length / (prefillNs / 1e9) : 0.0;
             double decodeTokPerSec = (decodeSteps > 0 && decodeNs > 0) ? decodeSteps / (decodeNs / 1e9) : 0.0;
+            double decodeMsPerTok = (decodeSteps > 0 && decodeNs > 0) ? decodeMs / decodeSteps : 0.0;
             long liveVramTotalMb = Engine.memoryStats().vramUsed() / (1024L * 1024L);
 
             System.out.println("------------------------------------------------------------------");
             System.out.printf("Summary: weight_dtype=%s | live_vram=%d MiB | generated=%d tokens%n",
                     precision, liveVramTotalMb, generated.size());
-            System.out.printf("Throughput: Prefill=%.2f tok/s (S=%d) | Decode=%.2f tok/s (%d steps)%n",
-                    prefillTokPerSec, promptTokens.length, decodeTokPerSec, decodeSteps);
+            System.out.printf("Throughput: Prefill=%.2f ms (%.2f tok/s, S=%d) | Decode=%.2f ms (%.2f tok/s, %.2f ms/tok, %d steps)%n",
+                    prefillMs, prefillTokPerSec, promptTokens.length, decodeMs, decodeTokPerSec, decodeMsPerTok, decodeSteps);
 
             if (tokenizer == null) {
                 System.out.println("Generated Token IDs: " + generated);
@@ -409,5 +423,6 @@ public final class LlamaCli {
         System.out.println("  --cpu-gflops <GFLOPS>     Host CPU compute estimate for --distributed planning (default: 250.0, 0 disables CPU)");
         System.out.println("  --cpu-ram-bw-gbps <GB/s>  Host CPU RAM bandwidth estimate for --distributed planning (default: 50.0)");
         System.out.println("  --ignore-eos              Continue generation past EOS token IDs");
+        System.out.println("  --warmup                  Run one unmeasured prefill + decode warmup pass and reset before timing");
     }
 }

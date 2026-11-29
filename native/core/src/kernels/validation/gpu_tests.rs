@@ -2232,6 +2232,60 @@ fn vec4_f16_gemv_and_llm_shapes_match_cpu() {
 }
 
 #[test]
+fn register_tiled_f16_prefill_gemm_matches_cpu() {
+    let Some(_gpu) = gpu() else { return };
+
+    // Exercises:
+    // - (39, 128, 64): non-multiple of 64 m (exact Qwen Prefill S=39 shape, hits TILE_64)
+    // - (131, 256, 128): non-multiple of 128 m (hits TILE_128 on discrete, TILE_64 on iGPU)
+    for (m, n, k) in [(39u32, 128u32, 64u32), (131u32, 256u32, 128u32)] {
+        // Exact binary fractions in FP16 so quantization error is zero
+        let a_data: Vec<f32> = (0..(m as usize) * (k as usize))
+            .map(|i| ((i % 13) as f32) * 0.03125 - 0.1875)
+            .collect();
+        let b_data: Vec<f32> = (0..(n as usize) * (k as usize))
+            .map(|i| (((i * 7 + 3) % 15) as f32) * 0.03125 - 0.21875)
+            .collect();
+
+        let id_a = upload(&a_data);
+        let id_b_f32 = upload(&b_data);
+        let id_b_f16 = hc4j_gpu_alloc_bytes((u64::from(n) * u64::from(k) * 2 + 3) & !3, 1);
+        assert_eq!(
+            dispatch_cast_f32_to_f16(id_b_f32, id_b_f16, u64::from(n) * u64::from(k)),
+            0
+        );
+
+        let id_out = hc4j_gpu_alloc((m as usize) * (n as usize));
+        assert_eq!(
+            dispatch_matmul_f32_f16(id_a, id_b_f16, id_out, m, n, k, FLAG_TRANS_B),
+            0
+        );
+
+        let got = download(id_out, (m as usize) * (n as usize));
+        for row in 0..m as usize {
+            for col in 0..n as usize {
+                let mut expected = 0.0f64;
+                for p in 0..k as usize {
+                    expected += (a_data[row * (k as usize) + p] as f64)
+                        * (b_data[col * (k as usize) + p] as f64);
+                }
+                let got_val = got[row * (n as usize) + col];
+                let diff = ((got_val as f64) - expected).abs();
+                assert!(
+                    diff <= 2e-2,
+                    "register-tiled f16 prefill GEMM (m={m}, n={n}, k={k}) mismatch at ({row},{col}): expected {expected}, got {got_val}"
+                );
+            }
+        }
+
+        free(id_a);
+        free(id_b_f32);
+        free(id_b_f16);
+        free(id_out);
+    }
+}
+
+#[test]
 fn gqa_decode_attn_mha_and_gqa_match_f64_reference() {
     let Some(_gpu) = gpu() else { return };
 

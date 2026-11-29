@@ -644,6 +644,41 @@ class LlamaRunnerTest {
                 "--distributed"
         }));
 
+        // Exercise LlamaCli.main with --warmup and verify runner.reset() yields identical greedy tokens and zero leak
+        String coldOut = captureStdout(() -> {
+            try {
+                LlamaCli.main(new String[]{
+                        "--model-dir", tempDir.toString(),
+                        "--prompt", "hello",
+                        "--max-new-tokens", "3",
+                        "--max-seq-len", "32",
+                        "--dtype", "f16",
+                        "--temperature", "0.0"
+                });
+            } catch (Exception e) {
+                throw new RuntimeException(e);
+            }
+        });
+        String warmOut = captureStdout(() -> {
+            try {
+                LlamaCli.main(new String[]{
+                        "--model-dir", tempDir.toString(),
+                        "--prompt", "hello",
+                        "--max-new-tokens", "3",
+                        "--max-seq-len", "32",
+                        "--dtype", "f16",
+                        "--temperature", "0.0",
+                        "--warmup"
+                });
+            } catch (Exception e) {
+                throw new RuntimeException(e);
+            }
+        });
+        assertEquals(extractGeneratedSection(coldOut), extractGeneratedSection(warmOut),
+                "--warmup + runner.reset() must produce identical tokens");
+        assertTrue(warmOut.contains("Prefill=") && warmOut.contains("ms/tok"),
+                "Expected Prefill ms/tok/s and Decode ms/tok summary in CLI output:\n" + warmOut);
+
         var memAfterCli = Engine.memoryStats();
         assertEquals(memBefore.tensorsDevice(), memAfterCli.tensorsDevice());
         assertEquals(memBefore.tensorsHost(), memAfterCli.tensorsHost());
@@ -793,6 +828,26 @@ class LlamaRunnerTest {
         assertEquals(memBefore.tensorsDevice(), memAfter.tensorsDevice());
         assertEquals(memBefore.tensorsHost(), memAfter.tensorsHost());
         assertEquals(memBefore.tensorsEvicted(), memAfter.tensorsEvicted());
+    }
+
+    private static String captureStdout(Runnable task) {
+        java.io.PrintStream prevOut = System.out;
+        java.io.ByteArrayOutputStream baos = new java.io.ByteArrayOutputStream();
+        try (java.io.PrintStream capture = new java.io.PrintStream(baos, true, java.nio.charset.StandardCharsets.UTF_8)) {
+            System.setOut(capture);
+            task.run();
+        } finally {
+            System.setOut(prevOut);
+        }
+        return baos.toString(java.nio.charset.StandardCharsets.UTF_8);
+    }
+
+    private static String extractGeneratedSection(String cliOutput) {
+        String divider = "------------------------------------------------------------------";
+        int first = cliOutput.indexOf(divider);
+        int second = first >= 0 ? cliOutput.indexOf(divider, first + divider.length()) : -1;
+        assertTrue(first >= 0 && second > first, "Missing CLI output delimiters:\n" + cliOutput);
+        return cliOutput.substring(first + divider.length(), second).trim();
     }
 
     // --- Helpers ---

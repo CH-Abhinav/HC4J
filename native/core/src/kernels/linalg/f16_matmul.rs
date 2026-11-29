@@ -1,10 +1,13 @@
 //! Mixed-precision `f32 x f16` GEMM and GEMV (`unpack2x16float`, WGSL 1.0 portable).
 
+use std::fmt::Write as _;
+use std::sync::OnceLock;
+
 use crate::engine::ErrorTrap;
 use crate::engine::error::{Hc4jError, Hc4jResult};
 use crate::kernels::elementwise::grid_2d;
 use crate::kernels::linalg::matmul::dispatch::{bind_group, tiled_grid};
-use crate::kernels::linalg::matmul::plan::FLAG_TRANS_B;
+use crate::kernels::linalg::matmul::plan::{Caps, FLAG_TRANS_B, TILE_64, TILE_128, TileConfig};
 use crate::kernels::reduce::params_bytes;
 use crate::memory::{TensorId, manager};
 
@@ -233,8 +236,132 @@ fn main(
 }
 "#;
 
+/// Generates a register-tiled `vec4` mixed-precision `f32 x f16^T` GEMM kernel for prefill (`m > 1`).
+/// Requires `trans_b == true`, `K % 8 == 0`, and `N % 4 == 0`.
+pub fn matmul_f32_f16_reg_trans_b_wgsl(cfg: TileConfig) -> String {
+    let TileConfig { bm, bn, bk, tm, tn } = cfg;
+    let tnv = tn / 4;
+    let tx_count = bn / tn;
+    let ty_count = bm / tm;
+    let threads = tx_count * ty_count;
+    let a_stride = bm + 1;
+    let b_stride = bn + 1;
+    let a_loads = (bm * bk / 4) / threads;
+    let b_oct_total = bn * (bk / 8);
+    let b_loads = b_oct_total.div_ceil(threads);
+    let group_span = bn / tnv;
+
+    let mut s = String::new();
+    let _ = writeln!(s, "struct Params {{\n    params: vec4<u32>,\n}}\n");
+    let _ = writeln!(s, "@group(0) @binding(0) var<storage, read_write> A: array<vec4<f32>>;");
+    let _ = writeln!(s, "@group(0) @binding(1) var<storage, read_write> B_f16: array<vec4<u32>>;");
+    let _ = writeln!(s, "@group(0) @binding(2) var<storage, read_write> OUT: array<vec4<f32>>;");
+    let _ = writeln!(s, "@group(0) @binding(3) var<uniform> p: Params;\n");
+    let _ = writeln!(s, "var<workgroup> As: array<f32, {}>;", bk * a_stride);
+    let _ = writeln!(s, "var<workgroup> Bs: array<f32, {}>;\n", bk * b_stride);
+    let _ = writeln!(s, "@compute @workgroup_size({tx_count}, {ty_count})");
+    let _ = writeln!(
+        s,
+        "fn main(@builtin(local_invocation_id) lid: vec3<u32>, @builtin(workgroup_id) wid: vec3<u32>, \
+         @builtin(num_workgroups) nwg: vec3<u32>) {{"
+    );
+    let _ = writeln!(s, "    let M = p.params.x; let N = p.params.y; let K = p.params.z;");
+    let _ = writeln!(s, "    let row0 = (wid.y + wid.z * nwg.y) * {bm}u;");
+    let _ = writeln!(s, "    let col0 = wid.x * {bn}u;");
+    let _ = writeln!(s, "    let tx = lid.x; let ty = lid.y;");
+    let _ = writeln!(s, "    let li = ty * {tx_count}u + tx;");
+    let _ = writeln!(s, "    var acc: array<vec4<f32>, {}>;", tm * tnv);
+    let _ = writeln!(s, "    let tiles = (K + {}u) / {bk}u;", bk - 1);
+    let _ = writeln!(s, "    for (var t = 0u; t < tiles; t = t + 1u) {{");
+    let _ = writeln!(s, "        let k0 = t * {bk}u;");
+
+    // A tile: BM rows x BK columns -> As[k][m] (k-major, padded).
+    for slot in 0..a_loads {
+        let _ = writeln!(s, "        {{");
+        let _ = writeln!(s, "            let idx = li + {}u;", slot * threads);
+        let _ = writeln!(s, "            let r = idx / {}u; let kq = idx % {}u;", bk / 4, bk / 4);
+        let _ = writeln!(s, "            let gr = row0 + r; let gk = k0 + kq * 4u;");
+        let _ = writeln!(s, "            var v = vec4<f32>(0.0);");
+        let _ = writeln!(s, "            if (gr < M && gk < K) {{ v = A[gr * (K >> 2u) + (gk >> 2u)]; }}");
+        let _ = writeln!(s, "            let a0 = kq * {}u + r;", 4 * a_stride);
+        for (q, c) in ["x", "y", "z", "w"].iter().enumerate() {
+            let _ = writeln!(s, "            As[a0 + {}u] = v.{c};", q as u32 * a_stride);
+        }
+        let _ = writeln!(s, "        }}");
+    }
+
+    // B_f16 tile (transposed [N, K]): BN rows x BK columns -> Bs[k][n] (k-major, padded).
+    for slot in 0..b_loads {
+        let _ = writeln!(s, "        {{");
+        let _ = writeln!(s, "            let idx = li + {}u;", slot * threads);
+        if b_oct_total < threads {
+            let _ = writeln!(s, "            if (idx < {b_oct_total}u) {{");
+        }
+        let indent = if b_oct_total < threads { "                " } else { "            " };
+        let _ = writeln!(s, "{indent}let n_local = idx / {}u; let kq = idx % {}u;", bk / 8, bk / 8);
+        let _ = writeln!(s, "{indent}let gn = col0 + n_local; let gk = k0 + kq * 8u;");
+        let _ = writeln!(s, "{indent}var w = vec4<u32>(0u);");
+        let _ = writeln!(s, "{indent}if (gn < N && gk < K) {{ w = B_f16[gn * (K >> 3u) + (gk >> 3u)]; }}");
+        let _ = writeln!(s, "{indent}let w0 = unpack2x16float(w.x);");
+        let _ = writeln!(s, "{indent}let w1 = unpack2x16float(w.y);");
+        let _ = writeln!(s, "{indent}let w2 = unpack2x16float(w.z);");
+        let _ = writeln!(s, "{indent}let w3 = unpack2x16float(w.w);");
+        let _ = writeln!(s, "{indent}let k_base = kq * 8u;");
+        for (pair_idx, var) in ["w0", "w1", "w2", "w3"].iter().enumerate() {
+            let k_even = pair_idx * 2;
+            let k_odd = k_even + 1;
+            let _ = writeln!(s, "{indent}Bs[(k_base + {k_even}u) * {b_stride}u + n_local] = {var}.x;");
+            let _ = writeln!(s, "{indent}Bs[(k_base + {k_odd}u) * {b_stride}u + n_local] = {var}.y;");
+        }
+        if b_oct_total < threads {
+            let _ = writeln!(s, "            }}");
+        }
+        let _ = writeln!(s, "        }}");
+    }
+    let _ = writeln!(s, "        workgroupBarrier();");
+
+    // Fully unrolled outer product over the tile's K.
+    for kk in 0..bk {
+        let _ = writeln!(s, "        {{");
+        for i in 0..tm {
+            let _ = writeln!(s, "            let a{i} = vec4<f32>(As[{}u + ty * {tm}u]);", kk * a_stride + i);
+        }
+        for j in 0..tnv {
+            let _ = writeln!(s, "            let bb{j} = {}u + tx * 4u;", kk * b_stride + j * group_span);
+            let _ = writeln!(
+                s,
+                "            let b{j} = vec4<f32>(Bs[bb{j}], Bs[bb{j} + 1u], Bs[bb{j} + 2u], Bs[bb{j} + 3u]);"
+            );
+        }
+        for i in 0..tm {
+            for j in 0..tnv {
+                let slot = i * tnv + j;
+                let _ = writeln!(s, "            acc[{slot}] = fma(a{i}, b{j}, acc[{slot}]);");
+            }
+        }
+        let _ = writeln!(s, "        }}");
+    }
+    let _ = writeln!(s, "        workgroupBarrier();");
+    let _ = writeln!(s, "    }}");
+
+    for i in 0..tm {
+        for j in 0..tnv {
+            let slot = i * tnv + j;
+            let _ = writeln!(s, "    {{");
+            let _ = writeln!(s, "        let r = row0 + ty * {tm}u + {i}u;");
+            let _ = writeln!(s, "        let c = col0 + {}u + tx * 4u;", j * group_span);
+            let _ = writeln!(s, "        if (r < M && c < N) {{");
+            let _ = writeln!(s, "            OUT[r * (N >> 2u) + (c >> 2u)] = acc[{slot}];");
+            let _ = writeln!(s, "        }}");
+            let _ = writeln!(s, "    }}");
+        }
+    }
+    let _ = writeln!(s, "}}");
+    s
+}
+
 /// Executes mixed-precision `f32 x f16` matrix multiplication returning `f32`.
-/// When `m == 1 && (flags & FLAG_TRANS_B) != 0 && k % 2 == 0`, uses the GEMV fast path.
+/// Uses GEMV fast paths when `m == 1 && trans_b`, and register-tiled `vec4` GEMM for prefill (`m > 1 && trans_b`).
 pub fn run_matmul_f32_f16(
     id_a: TensorId,
     id_b_f16: TensorId,
@@ -281,6 +408,9 @@ pub fn run_matmul_f32_f16(
         && engine.features.subgroup_min_size == 32
         && engine.features.subgroup_max_size == 32;
 
+    static REG64_WGSL: OnceLock<String> = OnceLock::new();
+    static REG128_WGSL: OnceLock<String> = OnceLock::new();
+
     let (pipeline_name, shader_source, grid, uniform_params) = if use_gemv {
         let n_wg = n.div_ceil(8);
         let (gx, gy) = grid_2d(n_wg, engine.limits.max_compute_workgroups_per_dimension);
@@ -297,6 +427,20 @@ pub fn run_matmul_f32_f16(
             (gx, gy, 1),
             [m, n, k, flags],
         )
+    } else if m > 1 && trans_b && k.is_multiple_of(8) && n.is_multiple_of(4) {
+        let caps = Caps::of(engine);
+        if caps.discrete && m >= 128 && n >= 128 && caps.fits(TILE_128) && caps.workgroup_storage >= 16_512 {
+            let wgsl = REG128_WGSL.get_or_init(|| matmul_f32_f16_reg_trans_b_wgsl(TILE_128));
+            let grid = tiled_grid(engine, n.div_ceil(TILE_128.bn), m.div_ceil(TILE_128.bm))?;
+            ("matmul_f32_f16_reg128_trans_b", wgsl.as_str(), grid, [m, n, k, 0])
+        } else if m >= 16 && n >= 64 && caps.fits(TILE_64) {
+            let wgsl = REG64_WGSL.get_or_init(|| matmul_f32_f16_reg_trans_b_wgsl(TILE_64));
+            let grid = tiled_grid(engine, n.div_ceil(TILE_64.bn), m.div_ceil(TILE_64.bm))?;
+            ("matmul_f32_f16_reg64_trans_b", wgsl.as_str(), grid, [m, n, k, 0])
+        } else {
+            let grid = tiled_grid(engine, n.div_ceil(16), m.div_ceil(16))?;
+            ("matmul_f32_f16_tiled16", MATMUL_F32_F16_TILED16_WGSL, grid, [m, n, k, 1])
+        }
     } else {
         let grid = tiled_grid(engine, n.div_ceil(16), m.div_ceil(16))?;
         (

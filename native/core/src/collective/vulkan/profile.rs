@@ -261,41 +261,44 @@ fn run_fma_benchmark(
         })
     };
 
-    // 1. Warm-up dispatch (64 iterations)
+    // 1. Warm-up dispatches (3 x 64 iterations) so GPU boost clocks exit idle P-states.
     write_iterations(node, uniform_buf, 64)?;
-    dispatch(workgroups)?;
+    for _ in 0..3 {
+        dispatch(workgroups)?;
+    }
 
-    // 2. Initial timed run (256 iterations)
-    write_iterations(node, uniform_buf, 256)?;
+    // 2. Calibrate iteration count so a single dispatch takes >= 3 ms.
+    let mut iterations = 256u32;
+    write_iterations(node, uniform_buf, iterations)?;
     let t0 = Instant::now();
     dispatch(workgroups)?;
     let elapsed0 = t0.elapsed();
 
-    let (total_flops, elapsed_secs) = if elapsed0.as_secs_f64() < 0.003 {
-        // Fast GPU: scale up to 2048 iterations (~536 MFLOPs)
-        write_iterations(node, uniform_buf, 2048)?;
+    if elapsed0.as_secs_f64() < 0.003 {
+        iterations = 2048;
+        write_iterations(node, uniform_buf, iterations)?;
         let t1 = Instant::now();
         dispatch(workgroups)?;
         let elapsed1 = t1.elapsed();
         if elapsed1.as_secs_f64() < 0.003 {
-            // Ultra-fast discrete GPU: scale up to 8192 iterations
-            write_iterations(node, uniform_buf, 8192)?;
-            let t2 = Instant::now();
-            dispatch(workgroups)?;
-            let elapsed2 = t2.elapsed();
-            let flops = (total_threads as f64) * 8192.0 * 8.0;
-            (flops, elapsed2.as_secs_f64())
-        } else {
-            let flops = (total_threads as f64) * 2048.0 * 8.0;
-            (flops, elapsed1.as_secs_f64())
+            iterations = 8192;
+            write_iterations(node, uniform_buf, iterations)?;
         }
-    } else {
-        let flops = (total_threads as f64) * 256.0 * 8.0;
-        (flops, elapsed0.as_secs_f64())
-    };
+    }
 
-    let gflops = if elapsed_secs > 0.0 {
-        (total_flops / elapsed_secs / 1e9).max(0.01)
+    // 3. Run 5 timed dispatches and take the median duration (times[2]).
+    let mut times = [0.0f64; 5];
+    for sample in &mut times {
+        let t = Instant::now();
+        dispatch(workgroups)?;
+        *sample = t.elapsed().as_secs_f64();
+    }
+    times.sort_by(f64::total_cmp);
+    let median_secs = times[2];
+    let total_flops = (total_threads as f64) * (iterations as f64) * 8.0;
+
+    let gflops = if median_secs > 0.0 {
+        (total_flops / median_secs / 1e9).max(0.01)
     } else {
         0.01
     };
@@ -590,25 +593,31 @@ fn run_vram_bw_benchmark(
         Ok(t0.elapsed().as_secs_f64())
     };
 
-    // Warm-up run
+    // Warm-up run + calibration, then median of 3 timed passes.
     let res = (|| -> Hc4jResult<f64> {
         let _ = dispatch_passes(2)?;
 
         let mut passes = 4u32;
-        let mut elapsed = dispatch_passes(passes)?;
+        let elapsed = dispatch_passes(passes)?;
         if elapsed < 0.004 {
             passes = 16;
-            elapsed = dispatch_passes(passes)?;
-            if elapsed < 0.004 {
+            let elapsed2 = dispatch_passes(passes)?;
+            if elapsed2 < 0.004 {
                 passes = 64;
-                elapsed = dispatch_passes(passes)?;
             }
         }
 
+        let mut times = [0.0f64; 3];
+        for sample in &mut times {
+            *sample = dispatch_passes(passes)?;
+        }
+        times.sort_by(f64::total_cmp);
+        let median_secs = times[1];
+
         // STREAM COPY performs 1 read + 1 write = 2 * copy_bytes DRAM traffic per pass.
         let total_bytes = 2.0 * (copy_bytes as f64) * (passes as f64);
-        let gbps = if elapsed > 0.0 {
-            (total_bytes / elapsed / 1e9).max(0.1)
+        let gbps = if median_secs > 0.0 {
+            (total_bytes / median_secs / 1e9).max(0.1)
         } else {
             0.1
         };

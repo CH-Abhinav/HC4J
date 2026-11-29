@@ -10,6 +10,7 @@ use crate::kernels::linalg::batched::BATCHED_TILED16_WGSL;
 use crate::kernels::linalg::f16_matmul::{
     MATMUL_F32_F16_GEMV_TRANS_B_VEC4_SG_WGSL, MATMUL_F32_F16_GEMV_TRANS_B_VEC4_WGSL,
     MATMUL_F32_F16_GEMV_TRANS_B_WGSL, MATMUL_F32_F16_TILED16_WGSL,
+    matmul_f32_f16_reg_trans_b_wgsl,
 };
 use crate::kernels::linalg::matmul::{
     TILE_64, TILE_128, TILED16_WGSL, TRANSPOSE_WGSL, gemv_cols_wgsl, gemv_rows_wgsl, register_kernel_wgsl,
@@ -298,6 +299,16 @@ fn f16_and_transformer_shaders() {
         "subgroup f16 vec4 gemv must require Capabilities::SUBGROUP"
     );
     validate_with("matmul_f32_f16_tiled16", MATMUL_F32_F16_TILED16_WGSL, f16_in_f32);
+    validate_with(
+        "matmul_f32_f16_reg64_trans_b",
+        &matmul_f32_f16_reg_trans_b_wgsl(TILE_64),
+        f16_in_f32,
+    );
+    validate_with(
+        "matmul_f32_f16_reg128_trans_b",
+        &matmul_f32_f16_reg_trans_b_wgsl(TILE_128),
+        f16_in_f32,
+    );
     validate_with("embedding_f16", crate::kernels::nn::embedding::EMBEDDING_F16_WGSL, f16_in_f32);
 }
 
