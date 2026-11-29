@@ -1,0 +1,299 @@
+//! Unified GPU weight representation (`F32`, `F16`, `QuantizedTensor`) and zero-bloat
+//! loaders for GGUF (`Q4_0`/`Q8_0`/`Q4_K`/`Q6_K`/`F16`/`F32`) and HuggingFace `.safetensors`.
+
+use std::path::Path;
+
+use hc4rs::{DType, GgufFile, Hc4jError, Hc4jResult, Linalg, Nn, QuantizedTensor, Tensor};
+
+use crate::config::{ModelArch, ModelConfig};
+use crate::safetensors::SafetensorsReader;
+
+/// Weight matrix stored natively in GPU memory as `F32`, packed `F16`, or GGML `QuantizedTensor`.
+#[derive(Debug, Clone)]
+pub enum WeightMatrix {
+    F32(Tensor),
+    F16(Tensor),
+    Quant(QuantizedTensor),
+}
+
+impl WeightMatrix {
+    /// Returns logical `[out_features, in_features]` shape.
+    pub fn shape(&self) -> &[usize] {
+        match self {
+            Self::F32(t) | Self::F16(t) => t.shape(),
+            Self::Quant(q) => q.shape(),
+        }
+    }
+
+    /// Computes `x @ weight^T (+ bias)` using the optimal kernel for the stored format.
+    pub fn linear_transposed(&self, x: &Tensor, bias: Option<&Tensor>) -> Hc4jResult<Tensor> {
+        match self {
+            Self::F32(w) | Self::F16(w) => Nn::linear_transposed(x, w, bias),
+            Self::Quant(q) => {
+                let y = Linalg::matmul_quantized(x, q)?;
+                match bias {
+                    Some(b) => Nn::add_row_bias(&y, b),
+                    None => Ok(y),
+                }
+            }
+        }
+    }
+
+    /// Gathers embedding rows for `I32` `token_ids` using `F32`, `F16`, or fused quantized gather.
+    pub fn embedding(&self, token_ids: &Tensor) -> Hc4jResult<Tensor> {
+        match self {
+            Self::F32(w) | Self::F16(w) => Nn::embedding(w, token_ids),
+            Self::Quant(q) => Nn::embedding_quantized(q, token_ids),
+        }
+    }
+
+    /// Approximate VRAM footprint in bytes.
+    pub fn byte_size(&self) -> u64 {
+        match self {
+            Self::F32(t) => (t.numel() as u64) * 4,
+            Self::F16(t) => (t.numel() as u64) * 2,
+            Self::Quant(q) => q.byte_size(),
+        }
+    }
+
+    /// Returns `F16` tensor if stored as `F16`, or `F32` tensor if stored as `F32` (`None` if quantized).
+    pub fn as_tensor(&self) -> Option<&Tensor> {
+        match self {
+            Self::F32(t) | Self::F16(t) => Some(t),
+            Self::Quant(_) => None,
+        }
+    }
+}
+
+/// Per-layer transformer weights (supporting both 2-norm and 4-norm architectures + QK-norm + QKV biases).
+#[derive(Debug)]
+pub struct LayerWeights {
+    pub attn_norm: Tensor,
+    pub post_attn_norm: Option<Tensor>,
+    pub q_proj: WeightMatrix,
+    pub k_proj: WeightMatrix,
+    pub v_proj: WeightMatrix,
+    pub o_proj: WeightMatrix,
+    pub q_bias: Option<Tensor>,
+    pub k_bias: Option<Tensor>,
+    pub v_bias: Option<Tensor>,
+    pub o_bias: Option<Tensor>,
+    pub q_norm: Option<Tensor>,
+    pub k_norm: Option<Tensor>,
+    pub ffn_norm: Tensor,
+    pub post_ffn_norm: Option<Tensor>,
+    pub gate_proj: WeightMatrix,
+    pub up_proj: WeightMatrix,
+    pub down_proj: WeightMatrix,
+}
+
+/// Complete GPU-resident decoder model weights.
+#[derive(Debug)]
+pub struct ModelWeights {
+    pub token_embd: WeightMatrix,
+    pub output_norm: Tensor,
+    pub lm_head: Option<WeightMatrix>,
+    pub layers: Vec<LayerWeights>,
+}
+
+impl ModelWeights {
+    /// Returns `lm_head` if untied, otherwise falls back to `token_embd`.
+    pub fn lm_head(&self) -> &WeightMatrix {
+        self.lm_head.as_ref().unwrap_or(&self.token_embd)
+    }
+
+    /// Approximate total model weight bytes resident in GPU memory.
+    pub fn total_bytes(&self) -> u64 {
+        let mut total = self.token_embd.byte_size() + (self.output_norm.numel() as u64) * 4;
+        if let Some(ref lm) = self.lm_head {
+            total += lm.byte_size();
+        }
+        for l in &self.layers {
+            total += l.q_proj.byte_size()
+                + l.k_proj.byte_size()
+                + l.v_proj.byte_size()
+                + l.o_proj.byte_size()
+                + l.gate_proj.byte_size()
+                + l.up_proj.byte_size()
+                + l.down_proj.byte_size();
+        }
+        total
+    }
+
+    /// Loads model weights from either a `.gguf` file or a HuggingFace Safetensors directory/file.
+    pub fn load(path: impl AsRef<Path>, config: &ModelConfig, target_float_dtype: DType) -> Hc4jResult<Self> {
+        let path = path.as_ref();
+        if path.is_file() && path.extension().is_some_and(|e| e.eq_ignore_ascii_case("gguf")) {
+            let gguf = GgufFile::open(path)?;
+            Self::from_gguf(&gguf, config)
+        } else {
+            let reader = SafetensorsReader::open(path)?;
+            Self::from_safetensors(&reader, config, target_float_dtype)
+        }
+    }
+
+    /// Loads weights from an already-opened [`GgufFile`], keeping quantized tensors natively quantized in VRAM.
+    pub fn from_gguf(gguf: &GgufFile, config: &ModelConfig) -> Hc4jResult<Self> {
+        let load_matrix = |name: &str| -> Hc4jResult<WeightMatrix> {
+            let info = gguf.tensor_info(name).ok_or(Hc4jError::NotFound)?;
+            if info.ggml_type.to_quant_type().is_some() {
+                Ok(WeightMatrix::Quant(gguf.load_quantized_tensor(name)?))
+            } else if info.ggml_type == hc4rs::GgmlType::F32 {
+                Ok(WeightMatrix::F32(gguf.load_f32_tensor(name)?))
+            } else {
+                Ok(WeightMatrix::F16(gguf.load_f16_tensor(name)?))
+            }
+        };
+        let load_opt_f32 = |name: &str| -> Hc4jResult<Option<Tensor>> {
+            if gguf.tensor_info(name).is_some() {
+                Ok(Some(gguf.load_f32_tensor(name)?))
+            } else {
+                Ok(None)
+            }
+        };
+
+        let token_embd = load_matrix("token_embd.weight")?;
+        let output_norm = gguf.load_f32_tensor("output_norm.weight")?;
+        let lm_head = if gguf.tensor_info("output.weight").is_some() {
+            Some(load_matrix("output.weight")?)
+        } else {
+            None
+        };
+
+        let mut layers = Vec::with_capacity(config.num_hidden_layers);
+        for l in 0..config.num_hidden_layers {
+            layers.push(LayerWeights {
+                attn_norm: gguf.load_f32_tensor(&format!("blk.{l}.attn_norm.weight"))?,
+                post_attn_norm: match load_opt_f32(&format!("blk.{l}.post_attention_norm.weight"))? {
+                    Some(t) => Some(t),
+                    None => load_opt_f32(&format!("blk.{l}.post_attn_norm.weight"))?,
+                },
+                q_proj: load_matrix(&format!("blk.{l}.attn_q.weight"))?,
+                k_proj: load_matrix(&format!("blk.{l}.attn_k.weight"))?,
+                v_proj: load_matrix(&format!("blk.{l}.attn_v.weight"))?,
+                o_proj: load_matrix(&format!("blk.{l}.attn_output.weight"))?,
+                q_bias: load_opt_f32(&format!("blk.{l}.attn_q.bias"))?,
+                k_bias: load_opt_f32(&format!("blk.{l}.attn_k.bias"))?,
+                v_bias: load_opt_f32(&format!("blk.{l}.attn_v.bias"))?,
+                o_bias: load_opt_f32(&format!("blk.{l}.attn_output.bias"))?,
+                q_norm: load_opt_f32(&format!("blk.{l}.attn_q_norm.weight"))?,
+                k_norm: load_opt_f32(&format!("blk.{l}.attn_k_norm.weight"))?,
+                ffn_norm: gguf.load_f32_tensor(&format!("blk.{l}.ffn_norm.weight"))?,
+                post_ffn_norm: match load_opt_f32(&format!("blk.{l}.post_ffw_norm.weight"))? {
+                    Some(t) => Some(t),
+                    None => load_opt_f32(&format!("blk.{l}.post_ffn_norm.weight"))?,
+                },
+                gate_proj: load_matrix(&format!("blk.{l}.ffn_gate.weight"))?,
+                up_proj: load_matrix(&format!("blk.{l}.ffn_up.weight"))?,
+                down_proj: load_matrix(&format!("blk.{l}.ffn_down.weight"))?,
+            });
+        }
+
+        Ok(Self {
+            token_embd,
+            output_norm,
+            lm_head,
+            layers,
+        })
+    }
+
+    /// Loads weights from a HuggingFace [`SafetensorsReader`].
+    /// Applies the `+1.0` offset to Gemma norm weights stored in HuggingFace checkpoints.
+    pub fn from_safetensors(
+        reader: &SafetensorsReader,
+        config: &ModelConfig,
+        target_float_dtype: DType,
+    ) -> Hc4jResult<Self> {
+        let dtype = match target_float_dtype {
+            DType::F32 | DType::F16 => target_float_dtype,
+            DType::I32 => return Err(Hc4jError::InvalidParam("target_float_dtype must be F32 or F16")),
+        };
+        let gemma_norm_offset = config.arch == ModelArch::Gemma && !config.from_gguf;
+        let has_4_norms = reader.has_tensor("model.layers.0.pre_feedforward_layernorm.weight");
+
+        let load_matrix = |name: &str| -> Hc4jResult<WeightMatrix> {
+            let t = reader.load_tensor(name, dtype)?;
+            Ok(match dtype {
+                DType::F32 => WeightMatrix::F32(t),
+                DType::F16 => WeightMatrix::F16(t),
+                DType::I32 => unreachable!(),
+            })
+        };
+        let load_norm = |name: &str| -> Hc4jResult<Tensor> {
+            let t = reader.load_tensor(name, DType::F32)?;
+            if gemma_norm_offset {
+                t.add_scalar(1.0)
+            } else {
+                Ok(t)
+            }
+        };
+        let load_opt_norm = |name: &str| -> Hc4jResult<Option<Tensor>> {
+            if reader.has_tensor(name) {
+                Ok(Some(load_norm(name)?))
+            } else {
+                Ok(None)
+            }
+        };
+        let load_opt_f32 = |name: &str| -> Hc4jResult<Option<Tensor>> {
+            if reader.has_tensor(name) {
+                Ok(Some(reader.load_tensor(name, DType::F32)?))
+            } else {
+                Ok(None)
+            }
+        };
+
+        let token_embd = load_matrix("model.embed_tokens.weight")?;
+        let output_norm = load_norm("model.norm.weight")?;
+        let lm_head = if !config.tie_word_embeddings && reader.has_tensor("lm_head.weight") {
+            Some(load_matrix("lm_head.weight")?)
+        } else {
+            None
+        };
+
+        let mut layers = Vec::with_capacity(config.num_hidden_layers);
+        for l in 0..config.num_hidden_layers {
+            let p = format!("model.layers.{l}");
+            let attn_norm = load_norm(&format!("{p}.input_layernorm.weight"))?;
+            let (post_attn_norm, ffn_norm, post_ffn_norm) = if has_4_norms {
+                (
+                    load_opt_norm(&format!("{p}.post_attention_layernorm.weight"))?,
+                    load_norm(&format!("{p}.pre_feedforward_layernorm.weight"))?,
+                    load_opt_norm(&format!("{p}.post_feedforward_layernorm.weight"))?,
+                )
+            } else {
+                (
+                    None,
+                    load_norm(&format!("{p}.post_attention_layernorm.weight"))?,
+                    None,
+                )
+            };
+
+            layers.push(LayerWeights {
+                attn_norm,
+                post_attn_norm,
+                q_proj: load_matrix(&format!("{p}.self_attn.q_proj.weight"))?,
+                k_proj: load_matrix(&format!("{p}.self_attn.k_proj.weight"))?,
+                v_proj: load_matrix(&format!("{p}.self_attn.v_proj.weight"))?,
+                o_proj: load_matrix(&format!("{p}.self_attn.o_proj.weight"))?,
+                q_bias: load_opt_f32(&format!("{p}.self_attn.q_proj.bias"))?,
+                k_bias: load_opt_f32(&format!("{p}.self_attn.k_proj.bias"))?,
+                v_bias: load_opt_f32(&format!("{p}.self_attn.v_proj.bias"))?,
+                o_bias: load_opt_f32(&format!("{p}.self_attn.o_proj.bias"))?,
+                q_norm: load_opt_norm(&format!("{p}.self_attn.q_norm.weight"))?,
+                k_norm: load_opt_norm(&format!("{p}.self_attn.k_norm.weight"))?,
+                ffn_norm,
+                post_ffn_norm,
+                gate_proj: load_matrix(&format!("{p}.mlp.gate_proj.weight"))?,
+                up_proj: load_matrix(&format!("{p}.mlp.up_proj.weight"))?,
+                down_proj: load_matrix(&format!("{p}.mlp.down_proj.weight"))?,
+            });
+        }
+
+        Ok(Self {
+            token_embd,
+            output_norm,
+            lm_head,
+            layers,
+        })
+    }
+}

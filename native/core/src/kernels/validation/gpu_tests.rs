@@ -2569,4 +2569,70 @@ fn quantized_kernels_gpu_parity_all_4_formats() {
     }
 }
 
+#[test]
+fn rope_neox_and_interleaved_match_f64_reference() {
+    use crate::kernels::nn::rope::run_rope_f32_with_mode;
+
+    let Some(_gpu) = gpu() else { return };
+    let (batch, seq_len, num_heads, head_dim) = (2u32, 3u32, 4u32, 8u32);
+    let pos_offset = 5u32;
+    let theta = 100_000.0f32;
+    let n = (batch * seq_len * num_heads * head_dim) as usize;
+    let src: Vec<f32> = (0..n).map(|i| ((i as f32) * 0.17).sin() * 1.5).collect();
+
+    for interleaved in [false, true] {
+        let id_in = upload(&src);
+        let id_out = hc4j_gpu_alloc(n);
+        run_rope_f32_with_mode(
+            id_in,
+            id_out,
+            batch,
+            seq_len,
+            num_heads,
+            head_dim,
+            pos_offset,
+            theta.to_bits(),
+            interleaved,
+        )
+        .unwrap();
+        let got = download(id_out, n);
+
+        let half = (head_dim / 2) as usize;
+        for b in 0..batch as usize {
+            for s in 0..seq_len as usize {
+                let pos = (pos_offset as usize + s) as f64;
+                for h in 0..num_heads as usize {
+                    let base = ((b * seq_len as usize + s) * num_heads as usize + h) * head_dim as usize;
+                    for d in 0..half {
+                        let freq = (-((theta as f64).ln()) * (2 * d) as f64 / head_dim as f64).exp();
+                        let angle = pos * freq;
+                        let (sn, cs) = angle.sin_cos();
+                        let (i0, i1) = if interleaved {
+                            (base + 2 * d, base + 2 * d + 1)
+                        } else {
+                            (base + d, base + d + half)
+                        };
+                        let x0 = src[i0] as f64;
+                        let x1 = src[i1] as f64;
+                        let exp0 = x0 * cs - x1 * sn;
+                        let exp1 = x0 * sn + x1 * cs;
+                        assert!(
+                            (got[i0] as f64 - exp0).abs() <= 1e-4,
+                            "interleaved={interleaved} idx0={i0} got={} exp={exp0}",
+                            got[i0]
+                        );
+                        assert!(
+                            (got[i1] as f64 - exp1).abs() <= 1e-4,
+                            "interleaved={interleaved} idx1={i1} got={} exp={exp1}",
+                            got[i1]
+                        );
+                    }
+                }
+            }
+        }
+        free(id_in);
+        free(id_out);
+    }
+}
+
 

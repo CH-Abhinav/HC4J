@@ -33,7 +33,7 @@ pub use kernels::quant::types::QuantType;
 pub use memory::{MemStats, TensorId};
 
 use kernels::linalg::{FLAG_TRANS_A, FLAG_TRANS_B};
-use kernels::math::{BinaryOp, DataType};
+use kernels::math::{BinaryOp, DataType, TrigOp};
 use kernels::nn::Activation;
 
 /// Supported element data types for [`Tensor`] buffers.
@@ -138,9 +138,42 @@ impl Engine {
         }
     }
 
+    /// Opens an RAII command-batching scope that calls `batch_end()` on drop.
+    pub fn open_batch(&self) -> Hc4jResult<BatchGuard> {
+        engine::batch_begin()?;
+        Ok(BatchGuard { active: true })
+    }
+
     /// Blocks until all previously submitted GPU work has completed.
     pub fn synchronize(&self) -> Hc4jResult<()> {
         engine::synchronize()
+    }
+}
+
+/// RAII guard for a WebGPU command batch opened via [`Engine::open_batch`].
+#[derive(Debug)]
+pub struct BatchGuard {
+    active: bool,
+}
+
+impl BatchGuard {
+    /// Ends the batch explicitly, returning any submission error.
+    pub fn finish(mut self) -> Hc4jResult<()> {
+        if self.active {
+            self.active = false;
+            engine::batch_end()
+        } else {
+            Ok(())
+        }
+    }
+}
+
+impl Drop for BatchGuard {
+    fn drop(&mut self) {
+        if self.active {
+            self.active = false;
+            let _ = engine::batch_end();
+        }
     }
 }
 
@@ -155,17 +188,30 @@ impl Drop for TensorGuard {
     }
 }
 
-/// Reference-counted RAII GPU/tiered tensor handle. Automatically frees the
-/// underlying [`TensorId`] when the final clone drops.
+/// Reference-counted RAII GPU/tiered tensor handle supporting zero-copy strided views
+/// (`reshape`, `permute`, `unsqueeze`, `broadcast_to`, `slice_ranges`).
+/// Automatically frees the underlying [`TensorId`] when the final clone drops.
 #[derive(Debug, Clone)]
 pub struct Tensor {
     guard: Arc<TensorGuard>,
     shape: Vec<usize>,
+    strides: Vec<usize>,
+    offset: usize,
     numel: usize,
     dtype: DType,
 }
 
 impl Tensor {
+    fn contiguous_strides(shape: &[usize]) -> Vec<usize> {
+        let mut strides = vec![1usize; shape.len()];
+        let mut acc = 1usize;
+        for i in (0..shape.len()).rev() {
+            strides[i] = acc;
+            acc *= shape[i];
+        }
+        strides
+    }
+
     fn checked_numel(shape: &[usize]) -> Hc4jResult<usize> {
         if shape.is_empty() || shape.contains(&0) {
             return Err(Hc4jError::InvalidParam("tensor shape must be non-empty with positive dimensions"));
@@ -183,6 +229,8 @@ impl Tensor {
         Ok(Self {
             guard: Arc::new(TensorGuard { id }),
             shape: shape.to_vec(),
+            strides: Self::contiguous_strides(shape),
+            offset: 0,
             numel,
             dtype,
         })
@@ -220,6 +268,21 @@ impl Tensor {
         Ok(tensor)
     }
 
+    /// Uploads raw IEEE-754 half-precision bits (`u16`) into a packed `DType::F16` tensor.
+    pub fn from_slice_f16_bits(bits: &[u16], shape: &[usize]) -> Hc4jResult<Self> {
+        let numel = Self::checked_numel(shape)?;
+        if bits.len() != numel {
+            return Err(Hc4jError::InvalidParam("f16 bits length does not match shape"));
+        }
+        let tensor = Self::uninit(shape, DType::F16)?;
+        let mut bytes = Vec::with_capacity(bits.len() * 2);
+        for &b in bits {
+            bytes.extend_from_slice(&b.to_le_bytes());
+        }
+        memory::write_bytes(tensor.id(), &bytes)?;
+        Ok(tensor)
+    }
+
     pub fn id(&self) -> TensorId {
         self.guard.id
     }
@@ -228,12 +291,185 @@ impl Tensor {
         &self.shape
     }
 
+    pub fn strides(&self) -> &[usize] {
+        &self.strides
+    }
+
+    pub fn offset(&self) -> usize {
+        self.offset
+    }
+
     pub fn numel(&self) -> usize {
         self.numel
     }
 
     pub fn dtype(&self) -> DType {
         self.dtype
+    }
+
+    /// Returns `true` when this tensor is row-major contiguous.
+    pub fn is_contiguous(&self) -> bool {
+        let mut expected = 1usize;
+        for i in (0..self.shape.len()).rev() {
+            if self.shape[i] != 1 && self.strides[i] != expected {
+                return false;
+            }
+            expected *= self.shape[i];
+        }
+        true
+    }
+
+    /// Returns a contiguous zero-offset tensor with identical logical contents.
+    pub fn contiguous(&self) -> Hc4jResult<Self> {
+        if self.is_contiguous() && self.offset == 0 {
+            return Ok(self.clone());
+        }
+        if self.dtype == DType::F16 {
+            return Err(Hc4jError::Unsupported("strided materialization does not support F16 views"));
+        }
+        let out = Tensor::uninit(&self.shape, self.dtype)?;
+        let shape_u32: Vec<u32> = self
+            .shape
+            .iter()
+            .map(|&d| u32::try_from(d).map_err(|_| Hc4jError::InvalidParam("dim exceeds u32")))
+            .collect::<Hc4jResult<_>>()?;
+        let strides_u32: Vec<u32> = self
+            .strides
+            .iter()
+            .map(|&s| u32::try_from(s).map_err(|_| Hc4jError::InvalidParam("stride exceeds u32")))
+            .collect::<Hc4jResult<_>>()?;
+        kernels::elementwise::run_copy_strided(
+            self.id(),
+            out.id(),
+            self.offset as u64,
+            &shape_u32,
+            &strides_u32,
+            self.numel,
+        )?;
+        Ok(out)
+    }
+
+    /// Returns a view (or contiguous copy if strided) with `new_shape`.
+    pub fn reshape(&self, new_shape: &[usize]) -> Hc4jResult<Self> {
+        let new_numel = Self::checked_numel(new_shape)?;
+        if new_numel != self.numel {
+            return Err(Hc4jError::InvalidParam("reshape element count mismatch"));
+        }
+        let base = if self.is_contiguous() && self.offset == 0 {
+            self.clone()
+        } else {
+            self.contiguous()?
+        };
+        Ok(Self {
+            guard: base.guard,
+            shape: new_shape.to_vec(),
+            strides: Self::contiguous_strides(new_shape),
+            offset: 0,
+            numel: new_numel,
+            dtype: base.dtype,
+        })
+    }
+
+    /// Returns a zero-copy permuted view according to `order`.
+    pub fn permute(&self, order: &[usize]) -> Hc4jResult<Self> {
+        let ndim = self.shape.len();
+        if order.len() != ndim {
+            return Err(Hc4jError::InvalidParam("permute order rank mismatch"));
+        }
+        let mut seen = vec![false; ndim];
+        let mut new_shape = Vec::with_capacity(ndim);
+        let mut new_strides = Vec::with_capacity(ndim);
+        for &ax in order {
+            if ax >= ndim || seen[ax] {
+                return Err(Hc4jError::InvalidParam("permute order must be a valid permutation"));
+            }
+            seen[ax] = true;
+            new_shape.push(self.shape[ax]);
+            new_strides.push(self.strides[ax]);
+        }
+        Ok(Self {
+            guard: self.guard.clone(),
+            shape: new_shape,
+            strides: new_strides,
+            offset: self.offset,
+            numel: self.numel,
+            dtype: self.dtype,
+        })
+    }
+
+    /// Returns a zero-copy view with a size-1 dimension inserted at `dim`.
+    pub fn unsqueeze(&self, dim: usize) -> Hc4jResult<Self> {
+        if dim > self.shape.len() {
+            return Err(Hc4jError::InvalidParam("unsqueeze dim out of bounds"));
+        }
+        let mut new_shape = self.shape.clone();
+        let mut new_strides = self.strides.clone();
+        new_shape.insert(dim, 1);
+        new_strides.insert(dim, 0);
+        Ok(Self {
+            guard: self.guard.clone(),
+            shape: new_shape,
+            strides: new_strides,
+            offset: self.offset,
+            numel: self.numel,
+            dtype: self.dtype,
+        })
+    }
+
+    /// Returns a zero-copy NumPy-broadcasted view of `target_shape`.
+    pub fn broadcast_to(&self, target_shape: &[usize]) -> Hc4jResult<Self> {
+        let new_numel = Self::checked_numel(target_shape)?;
+        let r_src = self.shape.len();
+        let r_tgt = target_shape.len();
+        if r_src > r_tgt {
+            return Err(Hc4jError::InvalidParam("broadcast_to target rank smaller than source"));
+        }
+        let mut new_strides = vec![0usize; r_tgt];
+        let off = r_tgt - r_src;
+        for i in 0..r_src {
+            let src_d = self.shape[i];
+            let tgt_d = target_shape[off + i];
+            if src_d == tgt_d {
+                new_strides[off + i] = self.strides[i];
+            } else if src_d == 1 {
+                new_strides[off + i] = 0;
+            } else {
+                return Err(Hc4jError::InvalidParam("incompatible shapes for broadcast_to"));
+            }
+        }
+        Ok(Self {
+            guard: self.guard.clone(),
+            shape: target_shape.to_vec(),
+            strides: new_strides,
+            offset: self.offset,
+            numel: new_numel,
+            dtype: self.dtype,
+        })
+    }
+
+    /// Returns a zero-copy slice view over `[start, end)` per axis.
+    pub fn slice_ranges(&self, ranges: &[(usize, usize)]) -> Hc4jResult<Self> {
+        if ranges.len() != self.shape.len() {
+            return Err(Hc4jError::InvalidParam("slice_ranges rank mismatch"));
+        }
+        let mut new_shape = Vec::with_capacity(ranges.len());
+        let mut new_offset = self.offset;
+        for (ax, &(start, end)) in ranges.iter().enumerate() {
+            if start >= end || end > self.shape[ax] {
+                return Err(Hc4jError::InvalidParam("slice_ranges out of bounds"));
+            }
+            new_offset += start * self.strides[ax];
+            new_shape.push(end - start);
+        }
+        let new_numel = Self::checked_numel(&new_shape)?;
+        Ok(Self {
+            guard: self.guard.clone(),
+            shape: new_shape,
+            strides: self.strides.clone(),
+            offset: new_offset,
+            numel: new_numel,
+            dtype: self.dtype,
+        })
     }
 
     /// Queries the current residency tier (`0 = VRAM`, `1 = Host RAM`, `2 = Disk`).
@@ -246,9 +482,17 @@ impl Tensor {
         if self.dtype != DType::F32 {
             return Err(Hc4jError::InvalidParam("tensor dtype is not F32"));
         }
+        if !self.is_contiguous() || self.offset != 0 {
+            return self.contiguous()?.to_f32_vec();
+        }
         let mut out = vec![0.0f32; self.numel];
         memory::download_f32(self.id(), &mut out)?;
         Ok(out)
+    }
+
+    /// Alias for [`Tensor::to_f32_vec`].
+    pub fn to_vec_f32(&self) -> Hc4jResult<Vec<f32>> {
+        self.to_f32_vec()
     }
 
     /// Downloads tensor contents as `Vec<i32>`.
@@ -256,9 +500,17 @@ impl Tensor {
         if self.dtype != DType::I32 {
             return Err(Hc4jError::InvalidParam("tensor dtype is not I32"));
         }
+        if !self.is_contiguous() || self.offset != 0 {
+            return self.contiguous()?.to_i32_vec();
+        }
         let mut out = vec![0i32; self.numel];
         memory::download_bytes(self.id(), bytemuck::cast_slice_mut(&mut out))?;
         Ok(out)
+    }
+
+    /// Alias for [`Tensor::to_i32_vec`].
+    pub fn to_vec_i32(&self) -> Hc4jResult<Vec<i32>> {
+        self.to_i32_vec()
     }
 
     /// Converts an `F32` tensor to packed `F16` storage (`u32` pairs).
@@ -266,39 +518,73 @@ impl Tensor {
         if self.dtype != DType::F32 {
             return Err(Hc4jError::InvalidParam("to_f16 requires an F32 tensor"));
         }
-        let out = Tensor::uninit(&self.shape, DType::F16)?;
-        kernels::math::run_cast_f32_to_f16(self.id(), out.id(), self.numel as u64)?;
+        let src = self.contiguous()?;
+        let out = Tensor::uninit(&src.shape, DType::F16)?;
+        kernels::math::run_cast_f32_to_f16(src.id(), out.id(), src.numel as u64)?;
         Ok(out)
     }
 
     /// Converts an `F16` (or `I32`) tensor to `F32`.
     pub fn to_f32(&self) -> Hc4jResult<Tensor> {
         match self.dtype {
-            DType::F32 => Ok(self.clone()),
+            DType::F32 => self.contiguous(),
             DType::F16 => {
                 let out = Tensor::uninit(&self.shape, DType::F32)?;
                 kernels::math::run_cast_f16_to_f32(self.id(), out.id(), self.numel as u64)?;
                 Ok(out)
             }
             DType::I32 => {
-                let out = Tensor::uninit(&self.shape, DType::F32)?;
-                kernels::math::run_cast(self.id(), out.id(), self.numel as u64, 0, 1)?;
+                let src = self.contiguous()?;
+                let out = Tensor::uninit(&src.shape, DType::F32)?;
+                kernels::math::run_cast(src.id(), out.id(), src.numel as u64, 0, 1)?;
                 Ok(out)
             }
         }
     }
 
-    fn binary(&self, rhs: &Tensor, op: BinaryOp) -> Hc4jResult<Tensor> {
-        if self.shape != rhs.shape || self.dtype != rhs.dtype {
+    fn u32_vec(vals: &[usize]) -> Hc4jResult<Vec<u32>> {
+        vals.iter()
+            .map(|&v| u32::try_from(v).map_err(|_| Hc4jError::InvalidParam("layout value exceeds u32")))
+            .collect()
+    }
+
+    fn binary_into(&self, rhs: &Tensor, out: &Tensor, op: BinaryOp) -> Hc4jResult<()> {
+        if self.shape != rhs.shape || self.shape != out.shape || self.dtype != rhs.dtype || self.dtype != out.dtype {
             return Err(Hc4jError::InvalidParam("binary operand shapes or dtypes do not match"));
+        }
+        if !out.is_contiguous() || out.offset != 0 {
+            return Err(Hc4jError::InvalidParam("binary output must be contiguous with zero offset"));
         }
         let dtype_code = match self.dtype {
             DType::I32 => 0,
             DType::F32 => 1,
             DType::F16 => return Err(Hc4jError::InvalidParam("binary arithmetic supports F32 and I32")),
         };
+        let a = if self.offset != 0 { self.contiguous()? } else { self.clone() };
+        let b = if rhs.offset != 0 { rhs.contiguous()? } else { rhs.clone() };
+
+        if a.is_contiguous() && b.is_contiguous() {
+            kernels::math::run_binary(op, dtype_code, a.id(), b.id(), out.id(), out.numel, None)
+        } else {
+            let shape_u32 = Self::u32_vec(&out.shape)?;
+            let sa_u32 = Self::u32_vec(&a.strides)?;
+            let sb_u32 = Self::u32_vec(&b.strides)?;
+            let sc_u32 = Self::u32_vec(&out.strides)?;
+            kernels::math::run_binary(
+                op,
+                dtype_code,
+                a.id(),
+                b.id(),
+                out.id(),
+                out.numel,
+                Some((&shape_u32, &sa_u32, &sb_u32, &sc_u32)),
+            )
+        }
+    }
+
+    fn binary(&self, rhs: &Tensor, op: BinaryOp) -> Hc4jResult<Tensor> {
         let out = Tensor::uninit(&self.shape, self.dtype)?;
-        kernels::math::run_binary(op, dtype_code, self.id(), rhs.id(), out.id(), self.numel, None)?;
+        self.binary_into(rhs, &out, op)?;
         Ok(out)
     }
 
@@ -316,6 +602,54 @@ impl Tensor {
 
     pub fn div(&self, rhs: &Tensor) -> Hc4jResult<Tensor> {
         self.binary(rhs, BinaryOp::Div)
+    }
+
+    /// In-place addition `self += rhs` (safe when `self` is contiguous with zero offset).
+    pub fn add_in_place(&self, rhs: &Tensor) -> Hc4jResult<()> {
+        self.binary_into(rhs, self, BinaryOp::Add)
+    }
+
+    /// In-place multiplication `self *= rhs` (safe when `self` is contiguous with zero offset).
+    pub fn mul_in_place(&self, rhs: &Tensor) -> Hc4jResult<()> {
+        self.binary_into(rhs, self, BinaryOp::Mul)
+    }
+
+    /// Elementwise scalar addition `self + val`.
+    pub fn add_scalar(&self, val: f32) -> Hc4jResult<Tensor> {
+        if self.dtype != DType::F32 {
+            return Err(Hc4jError::InvalidParam("add_scalar requires F32 tensor"));
+        }
+        let s = Tensor::from_f32(&[val], &[1])?.broadcast_to(&self.shape)?;
+        self.add(&s)
+    }
+
+    /// Elementwise scalar multiplication `self * val`.
+    pub fn mul_scalar(&self, val: f32) -> Hc4jResult<Tensor> {
+        if self.dtype != DType::F32 {
+            return Err(Hc4jError::InvalidParam("mul_scalar requires F32 tensor"));
+        }
+        let s = Tensor::from_f32(&[val], &[1])?.broadcast_to(&self.shape)?;
+        self.mul(&s)
+    }
+
+    /// In-place scalar multiplication `self *= val`.
+    pub fn mul_scalar_in_place(&self, val: f32) -> Hc4jResult<()> {
+        if self.dtype != DType::F32 {
+            return Err(Hc4jError::InvalidParam("mul_scalar_in_place requires F32 tensor"));
+        }
+        let s = Tensor::from_f32(&[val], &[1])?.broadcast_to(&self.shape)?;
+        self.mul_in_place(&s)
+    }
+
+    /// Elementwise hyperbolic tangent `tanh(self)`.
+    pub fn tanh(&self) -> Hc4jResult<Tensor> {
+        if self.dtype != DType::F32 {
+            return Err(Hc4jError::InvalidParam("tanh requires F32 tensor"));
+        }
+        let src = self.contiguous()?;
+        let out = Tensor::uninit(&src.shape, DType::F32)?;
+        kernels::math::run_trig_op(TrigOp::Tanh, src.id(), out.id(), src.numel, None)?;
+        Ok(out)
     }
 }
 
@@ -424,9 +758,53 @@ impl Linalg {
         Self::matmul_ex(a, b, false, false)
     }
 
-    /// Computes 2-D matrix multiplication `C = A @ B^T`. Supports `F32 @ F32` and `F32 @ F16`.
+    /// Computes 2-D or 3-D+ matrix multiplication `C = A @ B^T`. Supports `F32 @ F32` and `F32 @ F16`.
     pub fn matmul_transposed_b(a: &Tensor, b: &Tensor) -> Hc4jResult<Tensor> {
-        Self::matmul_ex(a, b, false, true)
+        if a.dtype != DType::F32 {
+            return Err(Hc4jError::InvalidParam("matmul left operand must be F32"));
+        }
+        if b.shape.len() != 2 {
+            return Err(Hc4jError::InvalidParam("matmul_transposed_b right operand must be 2-D [N, K]"));
+        }
+        if a.shape.len() == 2 {
+            return Self::matmul_ex(a, b, false, true);
+        }
+        let n = b.shape[0];
+        let k = b.shape[1];
+        let ea = a.contiguous()?;
+        let eb = b.contiguous()?;
+        let (m, out_shape) = if ea.shape.len() == 1 {
+            if ea.shape[0] != k {
+                return Err(Hc4jError::InvalidParam("matmul inner K dimension mismatch"));
+            }
+            (1usize, vec![n])
+        } else {
+            let ka = *ea.shape.last().unwrap_or(&0);
+            if ka != k {
+                return Err(Hc4jError::InvalidParam("matmul inner K dimension mismatch"));
+            }
+            let m = ea.shape[..ea.shape.len() - 1]
+                .iter()
+                .try_fold(1usize, |acc, &d| acc.checked_mul(d))
+                .ok_or(Hc4jError::InvalidParam("leading M dimension overflows usize"))?;
+            let mut s = ea.shape.clone();
+            if let Some(last) = s.last_mut() {
+                *last = n;
+            }
+            (m, s)
+        };
+        let m_u32 = u32::try_from(m).map_err(|_| Hc4jError::InvalidParam("M exceeds u32"))?;
+        let n_u32 = u32::try_from(n).map_err(|_| Hc4jError::InvalidParam("N exceeds u32"))?;
+        let k_u32 = u32::try_from(k).map_err(|_| Hc4jError::InvalidParam("K exceeds u32"))?;
+        let out = Tensor::uninit(&out_shape, DType::F32)?;
+        match eb.dtype {
+            DType::F32 => kernels::linalg::run_matmul(ea.id(), eb.id(), out.id(), m_u32, n_u32, k_u32, FLAG_TRANS_B)?,
+            DType::F16 => {
+                kernels::linalg::run_matmul_f32_f16(ea.id(), eb.id(), out.id(), m_u32, n_u32, k_u32, FLAG_TRANS_B)?;
+            }
+            DType::I32 => return Err(Hc4jError::InvalidParam("matmul does not support I32 operands")),
+        }
+        Ok(out)
     }
 
     /// Computes 2-D matrix multiplication `C = op(A) @ op(B)` with explicit transpose flags.
@@ -437,15 +815,17 @@ impl Linalg {
         if a.dtype != DType::F32 {
             return Err(Hc4jError::InvalidParam("matmul left operand must be F32"));
         }
+        let ea = a.contiguous()?;
+        let eb = if b.dtype == DType::F16 { b.clone() } else { b.contiguous()? };
         let (m, ka) = if trans_a {
-            (a.shape[1], a.shape[0])
+            (ea.shape[1], ea.shape[0])
         } else {
-            (a.shape[0], a.shape[1])
+            (ea.shape[0], ea.shape[1])
         };
         let (kb, n) = if trans_b {
-            (b.shape[1], b.shape[0])
+            (eb.shape[1], eb.shape[0])
         } else {
-            (b.shape[0], b.shape[1])
+            (eb.shape[0], eb.shape[1])
         };
         if ka != kb {
             return Err(Hc4jError::InvalidParam("matmul inner K dimension mismatch"));
@@ -463,16 +843,80 @@ impl Linalg {
         }
 
         let out = Tensor::uninit(&[m, n], DType::F32)?;
-        match b.dtype {
-            DType::F32 => kernels::linalg::run_matmul(a.id(), b.id(), out.id(), m_u32, n_u32, k_u32, flags)?,
+        match eb.dtype {
+            DType::F32 => kernels::linalg::run_matmul(ea.id(), eb.id(), out.id(), m_u32, n_u32, k_u32, flags)?,
             DType::F16 => {
                 if trans_a {
                     return Err(Hc4jError::Unsupported("f32 x f16 matmul does not support trans_a"));
                 }
-                kernels::linalg::run_matmul_f32_f16(a.id(), b.id(), out.id(), m_u32, n_u32, k_u32, flags)?;
+                kernels::linalg::run_matmul_f32_f16(ea.id(), eb.id(), out.id(), m_u32, n_u32, k_u32, flags)?;
             }
             DType::I32 => return Err(Hc4jError::InvalidParam("matmul does not support I32 operands")),
         }
+        Ok(out)
+    }
+
+    /// Computes batched 3-D..6-D `F32` matrix multiplication `C = A @ B` with NumPy batch broadcasting.
+    pub fn matmul_batched(a: &Tensor, b: &Tensor) -> Hc4jResult<Tensor> {
+        if a.dtype != DType::F32 || b.dtype != DType::F32 {
+            return Err(Hc4jError::InvalidParam("matmul_batched requires F32 operands"));
+        }
+        if a.shape.len() < 2 || b.shape.len() < 2 {
+            return Err(Hc4jError::InvalidParam("matmul_batched requires rank >= 2"));
+        }
+        if a.shape.len() == 2 && b.shape.len() == 2 {
+            return Self::matmul(a, b);
+        }
+        let ea = a.contiguous()?;
+        let eb = b.contiguous()?;
+        let (ra, rb) = (ea.shape.len(), eb.shape.len());
+        let (m, ka) = (ea.shape[ra - 2], ea.shape[ra - 1]);
+        let (kb, n) = (eb.shape[rb - 2], eb.shape[rb - 1]);
+        if ka != kb {
+            return Err(Hc4jError::InvalidParam("matmul_batched inner K dimension mismatch"));
+        }
+        let batch_a = &ea.shape[..ra - 2];
+        let batch_b = &eb.shape[..rb - 2];
+        let batch_rank = batch_a.len().max(batch_b.len());
+        if !(1..=4).contains(&batch_rank) {
+            return Err(Hc4jError::InvalidParam("matmul_batched batch rank must be in 1..=4"));
+        }
+        let mut batch_shape = Vec::with_capacity(batch_rank);
+        let mut a_bstrides = Vec::with_capacity(batch_rank);
+        let mut b_bstrides = Vec::with_capacity(batch_rank);
+        let off_a = batch_rank - batch_a.len();
+        let off_b = batch_rank - batch_b.len();
+        for i in 0..batch_rank {
+            let da = if i < off_a { 1 } else { batch_a[i - off_a] };
+            let db = if i < off_b { 1 } else { batch_b[i - off_b] };
+            if da != db && da != 1 && db != 1 {
+                return Err(Hc4jError::InvalidParam("matmul_batched incompatible batch shapes"));
+            }
+            let d = da.max(db);
+            batch_shape.push(u32::try_from(d).map_err(|_| Hc4jError::InvalidParam("batch dim exceeds u32"))?);
+            let sa = if i < off_a || (da == 1 && d > 1) { 0 } else { ea.strides[i - off_a] };
+            let sb = if i < off_b || (db == 1 && d > 1) { 0 } else { eb.strides[i - off_b] };
+            a_bstrides.push(u32::try_from(sa).map_err(|_| Hc4jError::InvalidParam("stride exceeds u32"))?);
+            b_bstrides.push(u32::try_from(sb).map_err(|_| Hc4jError::InvalidParam("stride exceeds u32"))?);
+        }
+
+        let mut out_shape: Vec<usize> = batch_shape.iter().map(|&d| d as usize).collect();
+        out_shape.push(m);
+        out_shape.push(n);
+        let out = Tensor::uninit(&out_shape, DType::F32)?;
+        kernels::linalg::run_batched_matmul(
+            ea.id(),
+            eb.id(),
+            out.id(),
+            u32::try_from(m).map_err(|_| Hc4jError::InvalidParam("M exceeds u32"))?,
+            u32::try_from(n).map_err(|_| Hc4jError::InvalidParam("N exceeds u32"))?,
+            u32::try_from(ka).map_err(|_| Hc4jError::InvalidParam("K exceeds u32"))?,
+            batch_rank as u32,
+            &batch_shape,
+            &a_bstrides,
+            &b_bstrides,
+            0,
+        )?;
         Ok(out)
     }
 
@@ -522,13 +966,14 @@ impl Linalg {
             (m, s)
         };
 
+        let ea = a.contiguous()?;
         let m_u32 = u32::try_from(m).map_err(|_| Hc4jError::InvalidParam("M exceeds u32"))?;
         let n_u32 = u32::try_from(n).map_err(|_| Hc4jError::InvalidParam("N exceeds u32"))?;
         let k_u32 = u32::try_from(k).map_err(|_| Hc4jError::InvalidParam("K exceeds u32"))?;
 
         let out = Tensor::uninit(&out_shape, DType::F32)?;
         kernels::quant::run_matmul_f32_quant(
-            a.id(),
+            ea.id(),
             b_transposed.id(),
             out.id(),
             m_u32,
@@ -545,56 +990,65 @@ pub struct Nn;
 
 impl Nn {
     fn rows_cols(x: &Tensor) -> Hc4jResult<(u32, u32)> {
-        if x.dtype != DType::F32 || x.shape.len() != 2 {
-            return Err(Hc4jError::InvalidParam("row operation expects a 2-D F32 tensor"));
+        if x.dtype != DType::F32 || x.shape.len() < 2 {
+            return Err(Hc4jError::InvalidParam("row operation expects an >= 2-D F32 tensor"));
         }
-        let rows = u32::try_from(x.shape[0]).map_err(|_| Hc4jError::InvalidParam("rows exceeds u32"))?;
-        let cols = u32::try_from(x.shape[1]).map_err(|_| Hc4jError::InvalidParam("cols exceeds u32"))?;
+        let cols_usize = *x.shape.last().unwrap_or(&0);
+        let rows_usize: usize = x.shape[..x.shape.len() - 1]
+            .iter()
+            .try_fold(1usize, |acc, &d| acc.checked_mul(d))
+            .ok_or(Hc4jError::InvalidParam("rows overflows usize"))?;
+        let rows = u32::try_from(rows_usize).map_err(|_| Hc4jError::InvalidParam("rows exceeds u32"))?;
+        let cols = u32::try_from(cols_usize).map_err(|_| Hc4jError::InvalidParam("cols exceeds u32"))?;
         Ok((rows, cols))
     }
 
-    /// Computes row-wise RMS normalization over a 2-D `F32` tensor.
+    /// Computes row-wise RMS normalization over a 2-D or 3-D+ `F32` tensor (normalizing the last axis).
     pub fn rms_norm(x: &Tensor, gamma: Option<&Tensor>, eps: f32) -> Hc4jResult<Tensor> {
-        let (rows, cols) = Self::rows_cols(x)?;
+        let ex = x.contiguous()?;
+        let (rows, cols) = Self::rows_cols(&ex)?;
         if let Some(g) = gamma
-            && (g.dtype != DType::F32 || g.numel != x.shape[1])
+            && (g.dtype != DType::F32 || g.numel != cols as usize)
         {
             return Err(Hc4jError::InvalidParam("gamma must be F32 with length == cols"));
         }
-        let out = Tensor::uninit(&x.shape, DType::F32)?;
+        let out = Tensor::uninit(&ex.shape, DType::F32)?;
         let g_id = gamma.map_or(0, Tensor::id);
-        kernels::nn::run_rmsnorm_rows_f32(x.id(), g_id, out.id(), rows, cols, eps.to_bits())?;
+        kernels::nn::run_rmsnorm_rows_f32(ex.id(), g_id, out.id(), rows, cols, eps.to_bits())?;
         Ok(out)
     }
 
-    /// Computes row-wise layer normalization over a 2-D `F32` tensor.
+    /// Computes row-wise layer normalization over a 2-D or 3-D+ `F32` tensor.
     pub fn layer_norm(
         x: &Tensor,
         gamma: Option<&Tensor>,
         beta: Option<&Tensor>,
         eps: f32,
     ) -> Hc4jResult<Tensor> {
-        let (rows, cols) = Self::rows_cols(x)?;
-        let out = Tensor::uninit(&x.shape, DType::F32)?;
+        let ex = x.contiguous()?;
+        let (rows, cols) = Self::rows_cols(&ex)?;
+        let out = Tensor::uninit(&ex.shape, DType::F32)?;
         let g_id = gamma.map_or(0, Tensor::id);
         let b_id = beta.map_or(0, Tensor::id);
-        kernels::nn::run_layernorm_rows_f32(x.id(), g_id, b_id, out.id(), rows, cols, eps.to_bits())?;
+        kernels::nn::run_layernorm_rows_f32(ex.id(), g_id, b_id, out.id(), rows, cols, eps.to_bits())?;
         Ok(out)
     }
 
-    /// Computes row-wise numerically stable softmax over a 2-D `F32` tensor.
+    /// Computes row-wise numerically stable softmax over the last axis of a 2-D or 3-D+ `F32` tensor.
     pub fn softmax(x: &Tensor) -> Hc4jResult<Tensor> {
-        let (rows, cols) = Self::rows_cols(x)?;
-        let out = Tensor::uninit(&x.shape, DType::F32)?;
-        kernels::nn::run_softmax_rows_f32(x.id(), out.id(), rows, cols, false)?;
+        let ex = x.contiguous()?;
+        let (rows, cols) = Self::rows_cols(&ex)?;
+        let out = Tensor::uninit(&ex.shape, DType::F32)?;
+        kernels::nn::run_softmax_rows_f32(ex.id(), out.id(), rows, cols, false)?;
         Ok(out)
     }
 
-    /// Computes row-wise log-softmax over a 2-D `F32` tensor.
+    /// Computes row-wise log-softmax over the last axis of a 2-D or 3-D+ `F32` tensor.
     pub fn log_softmax(x: &Tensor) -> Hc4jResult<Tensor> {
-        let (rows, cols) = Self::rows_cols(x)?;
-        let out = Tensor::uninit(&x.shape, DType::F32)?;
-        kernels::nn::run_softmax_rows_f32(x.id(), out.id(), rows, cols, true)?;
+        let ex = x.contiguous()?;
+        let (rows, cols) = Self::rows_cols(&ex)?;
+        let out = Tensor::uninit(&ex.shape, DType::F32)?;
+        kernels::nn::run_softmax_rows_f32(ex.id(), out.id(), rows, cols, true)?;
         Ok(out)
     }
 
@@ -602,8 +1056,9 @@ impl Nn {
         if x.dtype != DType::F32 {
             return Err(Hc4jError::InvalidParam("activation expects an F32 tensor"));
         }
-        let out = Tensor::uninit(&x.shape, DType::F32)?;
-        kernels::nn::run_activation_f32(x.id(), out.id(), x.numel, None, act as u32, alpha.to_bits())?;
+        let ex = x.contiguous()?;
+        let out = Tensor::uninit(&ex.shape, DType::F32)?;
+        kernels::nn::run_activation_f32(ex.id(), out.id(), ex.numel, None, act as u32, alpha.to_bits())?;
         Ok(out)
     }
 
@@ -621,6 +1076,10 @@ impl Nn {
 
     pub fn sigmoid(x: &Tensor) -> Hc4jResult<Tensor> {
         Self::activate(x, Activation::Sigmoid, 0.0)
+    }
+
+    pub fn tanh(x: &Tensor) -> Hc4jResult<Tensor> {
+        x.tanh()
     }
 
     /// Token embedding lookup (`table` may be `F32` or packed `F16`, `indices` is `I32`).
@@ -669,31 +1128,175 @@ impl Nn {
 
     /// Applies NeoX half-split Rotary Position Embedding (RoPE) to `[batch, seq_len, num_heads, head_dim]`.
     pub fn rope(x: &Tensor, pos_offset: u32, theta: f32) -> Hc4jResult<Tensor> {
-        if x.dtype != DType::F32 || x.shape.len() != 4 {
-            return Err(Hc4jError::InvalidParam("rope expects 4-D F32 [batch, seq_len, num_heads, head_dim]"));
+        Self::rope_with_mode(x, pos_offset, theta, false)
+    }
+
+    fn rope_dims(x: &Tensor) -> Hc4jResult<(u32, u32, u32, u32)> {
+        if x.dtype != DType::F32 {
+            return Err(Hc4jError::InvalidParam("rope expects an F32 tensor"));
         }
-        let out = Tensor::uninit(&x.shape, DType::F32)?;
-        kernels::nn::run_rope_f32(
-            x.id(),
+        let (b, s, h, d) = match *x.shape.as_slice() {
+            [b, s, h, d] => (b, s, h, d),
+            [s, h, d] => (1, s, h, d),
+            [s, d] => (1, s, 1, d),
+            _ => {
+                return Err(Hc4jError::InvalidParam(
+                    "rope expects 2-D, 3-D, or 4-D F32 tensor",
+                ));
+            }
+        };
+        Ok((
+            u32::try_from(b).map_err(|_| Hc4jError::InvalidParam("batch exceeds u32"))?,
+            u32::try_from(s).map_err(|_| Hc4jError::InvalidParam("seq_len exceeds u32"))?,
+            u32::try_from(h).map_err(|_| Hc4jError::InvalidParam("num_heads exceeds u32"))?,
+            u32::try_from(d).map_err(|_| Hc4jError::InvalidParam("head_dim exceeds u32"))?,
+        ))
+    }
+
+    /// Applies Rotary Position Embedding (RoPE) with selectable pair convention
+    /// (`interleaved == false` for NeoX half-split; `interleaved == true` for GGML Llama/Mistral).
+    pub fn rope_with_mode(x: &Tensor, pos_offset: u32, theta: f32, interleaved: bool) -> Hc4jResult<Tensor> {
+        let ex = x.contiguous()?;
+        let (b, s, h, d) = Self::rope_dims(&ex)?;
+        let out = Tensor::uninit(&ex.shape, DType::F32)?;
+        kernels::nn::run_rope_f32_with_mode(
+            ex.id(),
             out.id(),
-            x.shape[0] as u32,
-            x.shape[1] as u32,
-            x.shape[2] as u32,
-            x.shape[3] as u32,
+            b,
+            s,
+            h,
+            d,
             pos_offset,
             theta.to_bits(),
+            interleaved,
         )?;
         Ok(out)
     }
 
-    /// Adds 1-D bias `[cols]` onto each row of `[rows, cols]`.
+    /// Applies Rotary Position Embedding (RoPE) in-place on a contiguous zero-offset tensor.
+    pub fn rope_in_place_with_mode(x: &Tensor, pos_offset: u32, theta: f32, interleaved: bool) -> Hc4jResult<()> {
+        if !x.is_contiguous() || x.offset != 0 {
+            return Err(Hc4jError::InvalidParam("rope_in_place requires contiguous zero-offset tensor"));
+        }
+        let (b, s, h, d) = Self::rope_dims(x)?;
+        kernels::nn::run_rope_f32_with_mode(
+            x.id(),
+            x.id(),
+            b,
+            s,
+            h,
+            d,
+            pos_offset,
+            theta.to_bits(),
+            interleaved,
+        )
+    }
+
+    /// Linear layer `x @ weight^T (+ bias)` where `weight` is 2-D `[N, K]` (`F32` or `F16`).
+    pub fn linear_transposed(input: &Tensor, weight: &Tensor, bias: Option<&Tensor>) -> Hc4jResult<Tensor> {
+        let y = Linalg::matmul_transposed_b(input, weight)?;
+        match bias {
+            Some(b) => Self::add_row_bias(&y, b),
+            None => Ok(y),
+        }
+    }
+
+    /// Appends `[seq_len, num_kv_heads, head_dim]` into VRAM KV cache `[num_kv_heads, max_seq_len, head_dim]`.
+    pub fn kv_cache_append(cache: &Tensor, new_values: &Tensor, pos_offset: u32) -> Hc4jResult<()> {
+        if cache.dtype != DType::F32 || new_values.dtype != DType::F32 {
+            return Err(Hc4jError::InvalidParam("kv_cache_append requires F32 tensors"));
+        }
+        if !cache.is_contiguous() || cache.offset != 0 {
+            return Err(Hc4jError::InvalidParam("kv_cache_append cache must be contiguous zero-offset"));
+        }
+        let en = new_values.contiguous()?;
+        if cache.shape.len() != 3 || en.shape.len() != 3 {
+            return Err(Hc4jError::InvalidParam("kv_cache_append expects 3-D cache and new_values"));
+        }
+        if en.shape[1] != cache.shape[0] || en.shape[2] != cache.shape[2] {
+            return Err(Hc4jError::InvalidParam("kv_cache_append shape mismatch"));
+        }
+        kernels::nn::run_kv_cache_append_f32(
+            en.id(),
+            cache.id(),
+            u32::try_from(cache.shape[0]).map_err(|_| Hc4jError::InvalidParam("kv_heads exceeds u32"))?,
+            u32::try_from(cache.shape[1]).map_err(|_| Hc4jError::InvalidParam("max_seq_len exceeds u32"))?,
+            u32::try_from(cache.shape[2]).map_err(|_| Hc4jError::InvalidParam("head_dim exceeds u32"))?,
+            u32::try_from(en.shape[0]).map_err(|_| Hc4jError::InvalidParam("seq_len exceeds u32"))?,
+            pos_offset,
+        )
+    }
+
+    /// Fused single-token GQA/MHA decode attention reading directly from VRAM KV caches.
+    pub fn fused_gqa_decode_attn(
+        q: &Tensor,
+        k_cache: &Tensor,
+        v_cache: &Tensor,
+        total_len: u32,
+        scale: f32,
+    ) -> Hc4jResult<Tensor> {
+        if q.dtype != DType::F32 || k_cache.dtype != DType::F32 || v_cache.dtype != DType::F32 {
+            return Err(Hc4jError::InvalidParam("fused_gqa_decode_attn requires F32 tensors"));
+        }
+        if !k_cache.is_contiguous() || k_cache.offset != 0 || !v_cache.is_contiguous() || v_cache.offset != 0 {
+            return Err(Hc4jError::InvalidParam("KV caches must be contiguous zero-offset"));
+        }
+        if k_cache.shape.len() != 3 || k_cache.shape != v_cache.shape {
+            return Err(Hc4jError::InvalidParam("KV caches must have matching 3-D shapes"));
+        }
+        let eq = q.contiguous()?;
+        let (num_heads, head_dim, out_shape) = match *eq.shape.as_slice() {
+            [1, h, d] => (h, d, vec![1, h * d]),
+            [h, d] => (h, d, vec![h, d]),
+            _ => {
+                return Err(Hc4jError::InvalidParam(
+                    "fused_gqa_decode_attn q must be [1, num_heads, head_dim] or [num_heads, head_dim]",
+                ));
+            }
+        };
+        if head_dim != k_cache.shape[2] {
+            return Err(Hc4jError::InvalidParam("fused_gqa_decode_attn head_dim mismatch"));
+        }
+        let out = Tensor::uninit(&out_shape, DType::F32)?;
+        kernels::nn::run_gqa_decode_attn_f32(
+            eq.id(),
+            k_cache.id(),
+            v_cache.id(),
+            out.id(),
+            u32::try_from(num_heads).map_err(|_| Hc4jError::InvalidParam("num_heads exceeds u32"))?,
+            u32::try_from(k_cache.shape[0]).map_err(|_| Hc4jError::InvalidParam("kv_heads exceeds u32"))?,
+            u32::try_from(k_cache.shape[1]).map_err(|_| Hc4jError::InvalidParam("max_seq_len exceeds u32"))?,
+            total_len,
+            u32::try_from(head_dim).map_err(|_| Hc4jError::InvalidParam("head_dim exceeds u32"))?,
+            scale.to_bits(),
+        )?;
+        Ok(out)
+    }
+
+    /// Computes row-wise `argmax` returning `DType::I32` indices of shape `x.shape[..ndim - 1]`.
+    pub fn argmax_rows(x: &Tensor) -> Hc4jResult<Tensor> {
+        let ex = x.contiguous()?;
+        let (rows, cols) = Self::rows_cols(&ex)?;
+        let out_shape = if ex.shape.len() == 2 && ex.shape[0] == 1 {
+            vec![1]
+        } else {
+            ex.shape[..ex.shape.len() - 1].to_vec()
+        };
+        let out = Tensor::uninit(&out_shape, DType::I32)?;
+        kernels::reduce::run_row_argmax(ex.id(), out.id(), rows, cols, true)?;
+        Ok(out)
+    }
+
+    /// Adds 1-D bias `[cols]` onto each row of `[..., rows, cols]`.
     pub fn add_row_bias(x: &Tensor, bias: &Tensor) -> Hc4jResult<Tensor> {
-        let (rows, cols) = Self::rows_cols(x)?;
-        if bias.dtype != DType::F32 || bias.numel != x.shape[1] {
+        let ex = x.contiguous()?;
+        let (rows, cols) = Self::rows_cols(&ex)?;
+        if bias.dtype != DType::F32 || bias.numel != cols as usize {
             return Err(Hc4jError::InvalidParam("bias must be F32 with length == cols"));
         }
-        let out = Tensor::uninit(&x.shape, DType::F32)?;
-        kernels::nn::run_row_bias(x.id(), bias.id(), out.id(), rows, cols)?;
+        let eb = bias.contiguous()?;
+        let out = Tensor::uninit(&ex.shape, DType::F32)?;
+        kernels::nn::run_row_bias(ex.id(), eb.id(), out.id(), rows, cols)?;
         Ok(out)
     }
 }
@@ -735,6 +1338,10 @@ impl Collective {
                 .copied()
                 .ok_or(Hc4jError::InvalidParam("rank out of range"))
         })
+    }
+
+    pub fn device_profiles(&self) -> Hc4jResult<Vec<DeviceProfileC>> {
+        collective::with_backend(self.handle, |b| Ok(b.device_profiles().to_vec()))
     }
 
     pub fn links(&self) -> Hc4jResult<Vec<LinkInfo>> {

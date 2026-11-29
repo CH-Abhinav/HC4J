@@ -1,0 +1,12 @@
+[package]
+name = "hc4x-llm"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Standalone pure-Rust GPU LLM inference engine (GGUF + Safetensors) built on hc4rs."
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+hc4rs = { path = "../core" }

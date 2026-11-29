@@ -1,4 +1,4 @@
-//! Rotary Position Embedding (RoPE) kernel (NeoX half-split convention).
+//! Rotary Position Embedding (RoPE) kernel supporting NeoX half-split and GGML interleaved pairs.
 
 use crate::engine::ErrorTrap;
 use crate::engine::error::{Hc4jError, Hc4jResult};
@@ -15,7 +15,7 @@ struct Params {
     pos_offset: u32,
     theta_bits: u32,
     total_pairs: u32,
-    _pad: u32,
+    flags: u32,
 }
 
 @group(0) @binding(0) var<storage, read_write> IN: array<f32>;
@@ -46,10 +46,13 @@ fn main(
     let sn = sin(angle);
 
     let base = ((b * p.seq_len + s) * p.num_heads + h) * p.head_dim;
-    let x0 = IN[base + d];
-    let x1 = IN[base + d + half];
-    OUT[base + d] = x0 * c - x1 * sn;
-    OUT[base + d + half] = x0 * sn + x1 * c;
+    let interleaved = (p.flags & 1u) != 0u;
+    let idx0 = select(base + d, base + 2u * d, interleaved);
+    let idx1 = select(base + d + half, base + 2u * d + 1u, interleaved);
+    let x0 = IN[idx0];
+    let x1 = IN[idx1];
+    OUT[idx0] = x0 * c - x1 * sn;
+    OUT[idx1] = x0 * sn + x1 * c;
 }
 "#;
 
@@ -65,6 +68,35 @@ pub fn run_rope_f32(
     head_dim: u32,
     pos_offset: u32,
     theta_bits: u32,
+) -> Hc4jResult<()> {
+    run_rope_f32_with_mode(
+        id_in,
+        id_out,
+        batch,
+        seq_len,
+        num_heads,
+        head_dim,
+        pos_offset,
+        theta_bits,
+        false,
+    )
+}
+
+/// Dispatches Rotary Position Embedding (RoPE) over an `f32` tensor with selectable pair layout:
+/// `interleaved == false` (NeoX half-split: `(d, d + half)`) or
+/// `interleaved == true` (GGML Llama/Mistral interleaved: `(2*d, 2*d + 1)`).
+/// In-place safe (`id_in == id_out`).
+#[allow(clippy::too_many_arguments)]
+pub fn run_rope_f32_with_mode(
+    id_in: TensorId,
+    id_out: TensorId,
+    batch: u32,
+    seq_len: u32,
+    num_heads: u32,
+    head_dim: u32,
+    pos_offset: u32,
+    theta_bits: u32,
+    interleaved: bool,
 ) -> Hc4jResult<()> {
     if batch == 0 || seq_len == 0 || num_heads == 0 || head_dim == 0 {
         return Err(Hc4jError::InvalidParam("batch, seq_len, num_heads, and head_dim must be positive"));
@@ -105,7 +137,7 @@ pub fn run_rope_f32(
         pos_offset,
         theta_bits,
         total_pairs_u32,
-        0,
+        u32::from(interleaved),
     ];
     let param_bytes: &[u8] = bytemuck::cast_slice(&params);
 
