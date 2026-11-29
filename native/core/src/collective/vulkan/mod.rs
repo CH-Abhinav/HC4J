@@ -249,6 +249,7 @@ impl CollectiveBackend for VulkanP2pBackend {
         if let Some((rank, buf, _)) = entry {
             if let Ok(mut pipes) = self.rank_pipelines[rank].lock() {
                 pipes.reduce.invalidate_desc_cache();
+                pipes.gemm.invalidate_desc_cache();
             }
             destroy_buf(&self.nodes[rank], &buf);
             Ok(())
@@ -483,7 +484,7 @@ impl CollectiveBackend for VulkanP2pBackend {
             (b_a.buffer, b_b.buffer, raw_bias, b_c.buffer)
         };
 
-        let pipes = self.rank_pipelines[rank].lock().unwrap();
+        let mut pipes = self.rank_pipelines[rank].lock().unwrap();
         pipes.gemm.dispatch(node, raw_a, raw_b, raw_bias, raw_c, m, n, k, flags)
     }
 
@@ -1518,6 +1519,147 @@ mod tests {
             backend.free(buf_v).unwrap();
             backend.free(buf_o).unwrap();
             backend.free(buf_stats).unwrap();
+        }
+    }
+
+    #[test]
+    fn test_vulkan_p2p_gemm_bias_act_register_tiled_parity() {
+        let backend = match VulkanP2pBackend::new(1) {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!("Skipping Vulkan test (ICD unavailable): {e}");
+                return;
+            }
+        };
+
+        // Test shapes covering reg128 (on discrete GPU) / reg64 (320x256x128),
+        // reg64-only (96x80x64), and tiled16 fallback (65x66x64).
+        let cases = [
+            (320usize, 256usize, 128usize, true, 0u32), // NONE, no bias
+            (320, 256, 128, true, 1),                   // BIAS + GELU
+            (320, 256, 128, false, 2),                  // no bias + SILU
+            (96, 80, 64, true, 3),                      // BIAS + RELU (reg64)
+            (65, 66, 64, true, 1),                      // BIAS + GELU (tiled16 fallback: n % 4 != 0)
+        ];
+
+        for (m, n, k, use_bias, act_kind) in cases {
+            let a_data: Vec<f32> = (0..m * k).map(|i| ((i % 13) as f32 - 6.0) * 0.05).collect();
+            let b_data: Vec<f32> = (0..k * n).map(|i| ((i % 11) as f32 - 5.0) * 0.05).collect();
+            let bias_data: Vec<f32> = (0..n).map(|i| ((i % 7) as f32 - 3.0) * 0.05).collect();
+
+            let buf_a = backend.alloc(0, (m * k) as u64).unwrap();
+            let buf_b = backend.alloc(0, (k * n) as u64).unwrap();
+            let buf_bias = if use_bias {
+                let b = backend.alloc(0, n as u64).unwrap();
+                backend.write(b, &bias_data).unwrap();
+                b
+            } else {
+                0
+            };
+            let buf_c = backend.alloc(0, (m * n) as u64).unwrap();
+
+            backend.write(buf_a, &a_data).unwrap();
+            backend.write(buf_b, &b_data).unwrap();
+
+            let flags = u32::from(use_bias) | (act_kind << 1);
+            backend
+                .gemm_bias_act(0, buf_a, buf_b, buf_bias, buf_c, m as u32, n as u32, k as u32, flags)
+                .unwrap();
+
+            let mut c_res = vec![0.0f32; m * n];
+            backend.read(buf_c, &mut c_res).unwrap();
+
+            let cpu_ref = cpu_gemm_bias_act(
+                &a_data,
+                &b_data,
+                if use_bias { Some(&bias_data) } else { None },
+                m,
+                n,
+                k,
+                act_kind,
+            );
+            for i in 0..m * n {
+                assert!(
+                    (c_res[i] - cpu_ref[i]).abs() <= 1e-3,
+                    "register-tiled GEMM mismatch ({m}x{n}x{k}, bias={use_bias}, act={act_kind}) at {i}: got {}, expected {}",
+                    c_res[i],
+                    cpu_ref[i]
+                );
+            }
+
+            backend.free(buf_a).unwrap();
+            backend.free(buf_b).unwrap();
+            if buf_bias != 0 {
+                backend.free(buf_bias).unwrap();
+            }
+            backend.free(buf_c).unwrap();
+        }
+    }
+
+    #[test]
+    fn test_vulkan_p2p_gemm_bias_act_concurrent_ranks() {
+        let backend = match VulkanP2pBackend::new(2) {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!("Skipping 2-rank concurrent Vulkan test (ICD unavailable): {e}");
+                return;
+            }
+        };
+
+        let m = 96usize;
+        let k = 64usize;
+        let n = 80usize;
+
+        let mut bufs = Vec::with_capacity(2);
+        let mut refs = Vec::with_capacity(2);
+
+        for rank in 0..2usize {
+            let offset = (rank as f32 + 1.0) * 0.03;
+            let a_data: Vec<f32> = (0..m * k).map(|i| ((i % 13) as f32 - 6.0) * 0.05 + offset).collect();
+            let b_data: Vec<f32> = (0..k * n).map(|i| ((i % 11) as f32 - 5.0) * 0.05 - offset).collect();
+            let bias_data: Vec<f32> = (0..n).map(|i| ((i % 5) as f32 - 2.0) * 0.05).collect();
+
+            let buf_a = backend.alloc(rank, (m * k) as u64).unwrap();
+            let buf_b = backend.alloc(rank, (k * n) as u64).unwrap();
+            let buf_bias = backend.alloc(rank, n as u64).unwrap();
+            let buf_c = backend.alloc(rank, (m * n) as u64).unwrap();
+
+            backend.write(buf_a, &a_data).unwrap();
+            backend.write(buf_b, &b_data).unwrap();
+            backend.write(buf_bias, &bias_data).unwrap();
+
+            refs.push(cpu_gemm_bias_act(&a_data, &b_data, Some(&bias_data), m, n, k, 2));
+            bufs.push((buf_a, buf_b, buf_bias, buf_c));
+        }
+
+        std::thread::scope(|s| {
+            for (rank, &(buf_a, buf_b, buf_bias, buf_c)) in bufs.iter().enumerate() {
+                let backend_ref = &backend;
+                s.spawn(move || {
+                    for _ in 0..4 {
+                        backend_ref
+                            .gemm_bias_act(rank, buf_a, buf_b, buf_bias, buf_c, m as u32, n as u32, k as u32, 1 | (2 << 1))
+                            .unwrap();
+                    }
+                });
+            }
+        });
+
+        for (rank, &(buf_a, buf_b, buf_bias, buf_c)) in bufs.iter().enumerate() {
+            let mut c_res = vec![0.0f32; m * n];
+            backend.read(buf_c, &mut c_res).unwrap();
+            for i in 0..m * n {
+                assert!(
+                    (c_res[i] - refs[rank][i]).abs() <= 1e-3,
+                    "concurrent rank {rank} GEMM mismatch at {i}: got {}, expected {}",
+                    c_res[i],
+                    refs[rank][i]
+                );
+            }
+            backend.free(buf_a).unwrap();
+            backend.free(buf_b).unwrap();
+            backend.free(buf_bias).unwrap();
+            backend.free(buf_c).unwrap();
         }
     }
 }

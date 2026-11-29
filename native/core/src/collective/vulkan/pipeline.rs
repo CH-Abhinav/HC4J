@@ -4,6 +4,7 @@
 use ash::vk;
 
 use crate::collective::vulkan::device::{BufMem, GpuNode, alloc_device_local, alloc_staging, destroy_buf, one_shot_submit};
+use crate::collective::vulkan::ring::{spin_us_budget, wait_fence_adaptive};
 use crate::collective::vulkan::transport::{EDGE_PIPELINE_SLOTS, SendMutPtr};
 use crate::engine::error::{Hc4jError, Hc4jResult};
 
@@ -575,29 +576,75 @@ impl ReducePipeline {
 }
 
 pub(crate) const GEMM_BIAS_ACT_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/collective_gemm_bias_act.spv"));
+pub(crate) const GEMM_BIAS_ACT_REG64_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/collective_gemm_bias_act_reg64.spv"));
+pub(crate) const GEMM_BIAS_ACT_REG128_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/collective_gemm_bias_act_reg128.spv"));
 pub(crate) const SPLIT_KV_ATTN_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/collective_split_kv_attn.spv"));
 
+#[inline]
+fn create_compute_pipeline_from_spv(
+    device: &ash::Device,
+    layout: vk::PipelineLayout,
+    spv_bytes: &[u8],
+    label: &str,
+) -> Hc4jResult<(vk::ShaderModule, vk::Pipeline)> {
+    let mut cursor = std::io::Cursor::new(spv_bytes);
+    let code = ash::util::read_spv(&mut cursor)
+        .map_err(|e| Hc4jError::Device(format!("failed to parse {label} SPIR-V bytecode: {e}")))?;
+
+    let module_ci = vk::ShaderModuleCreateInfo::default().code(&code);
+    let shader_module = unsafe { device.create_shader_module(&module_ci, None) }
+        .map_err(|e| Hc4jError::Device(format!("create_shader_module for {label} failed: {e}")))?;
+
+    let stage = vk::PipelineShaderStageCreateInfo::default()
+        .stage(vk::ShaderStageFlags::COMPUTE)
+        .module(shader_module)
+        .name(c"main");
+    let pipe_ci = vk::ComputePipelineCreateInfo::default()
+        .stage(stage)
+        .layout(layout);
+    let pipeline = unsafe {
+        device.create_compute_pipelines(vk::PipelineCache::null(), &[pipe_ci], None)
+    }
+    .map_err(|e| {
+        unsafe { device.destroy_shader_module(shader_module, None) };
+        Hc4jError::Device(format!("create_compute_pipelines for {label} failed: {e:?}"))
+    })?[0];
+
+    Ok((shader_module, pipeline))
+}
+
+#[inline]
+fn fold_row_tiles(tiles: u32, max_y: u32) -> (u32, u32) {
+    let max_y = max_y.max(1);
+    if tiles <= max_y {
+        (tiles, 1)
+    } else {
+        let gz = tiles.div_ceil(max_y);
+        (tiles.div_ceil(gz), gz)
+    }
+}
+
 pub(crate) struct GemmPipeline {
-    pub pipeline: vk::Pipeline,
+    pub pipeline_tiled16: vk::Pipeline,
+    pub pipeline_reg64: vk::Pipeline,
+    pub pipeline_reg128: Option<vk::Pipeline>,
     pub layout: vk::PipelineLayout,
     pub desc_set_layout: vk::DescriptorSetLayout,
     pub desc_pool: vk::DescriptorPool,
     pub desc_set: vk::DescriptorSet,
-    pub shader_module: vk::ShaderModule,
+    pub shader_module_tiled16: vk::ShaderModule,
+    pub shader_module_reg64: vk::ShaderModule,
+    pub shader_module_reg128: Option<vk::ShaderModule>,
     pub uniform_buf: BufMem,
+    pub uniform_ptr: SendMutPtr<u32>,
     pub dummy_bias: BufMem,
+    pub cb: vk::CommandBuffer,
+    pub fence: vk::Fence,
+    bound_descs: Option<(vk::Buffer, vk::Buffer, vk::Buffer, vk::Buffer)>,
 }
 
 impl GemmPipeline {
     pub fn new(node: &GpuNode) -> Hc4jResult<Self> {
-        let mut cursor = std::io::Cursor::new(GEMM_BIAS_ACT_SPV);
-        let code = ash::util::read_spv(&mut cursor)
-            .map_err(|e| Hc4jError::Device(format!("failed to parse GEMM SPIR-V bytecode: {e}")))?;
-
-        let module_ci = vk::ShaderModuleCreateInfo::default().code(&code);
-        let shader_module = unsafe { node.device.create_shader_module(&module_ci, None) }
-            .map_err(|e| Hc4jError::Device(format!("create_shader_module for GEMM failed: {e}")))?;
-
         let bindings = [
             vk::DescriptorSetLayoutBinding::default()
                 .binding(0)
@@ -628,39 +675,68 @@ impl GemmPipeline {
 
         let dsl_ci = vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings);
         let desc_set_layout = unsafe { node.device.create_descriptor_set_layout(&dsl_ci, None) }
-            .map_err(|e| {
-                unsafe { node.device.destroy_shader_module(shader_module, None) };
-                Hc4jError::Device(format!("create_descriptor_set_layout for GEMM failed: {e}"))
-            })?;
+            .map_err(|e| Hc4jError::Device(format!("create_descriptor_set_layout for GEMM failed: {e}")))?;
 
         let layout_ci = vk::PipelineLayoutCreateInfo::default()
             .set_layouts(std::slice::from_ref(&desc_set_layout));
         let layout = unsafe { node.device.create_pipeline_layout(&layout_ci, None) }
             .map_err(|e| {
-                unsafe {
-                    node.device.destroy_descriptor_set_layout(desc_set_layout, None);
-                    node.device.destroy_shader_module(shader_module, None);
-                }
+                unsafe { node.device.destroy_descriptor_set_layout(desc_set_layout, None) };
                 Hc4jError::Device(format!("create_pipeline_layout for GEMM failed: {e}"))
             })?;
 
-        let stage = vk::PipelineShaderStageCreateInfo::default()
-            .stage(vk::ShaderStageFlags::COMPUTE)
-            .module(shader_module)
-            .name(c"main");
+        let (shader_module_tiled16, pipeline_tiled16) =
+            match create_compute_pipeline_from_spv(&node.device, layout, GEMM_BIAS_ACT_SPV, "GEMM tiled16") {
+                Ok(v) => v,
+                Err(e) => {
+                    unsafe {
+                        node.device.destroy_pipeline_layout(layout, None);
+                        node.device.destroy_descriptor_set_layout(desc_set_layout, None);
+                    }
+                    return Err(e);
+                }
+            };
 
-        let pipe_ci = vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout);
-        let pipeline = unsafe {
-            node.device.create_compute_pipelines(vk::PipelineCache::null(), &[pipe_ci], None)
-        }
-        .map_err(|e| {
-            unsafe {
-                node.device.destroy_pipeline_layout(layout, None);
-                node.device.destroy_descriptor_set_layout(desc_set_layout, None);
-                node.device.destroy_shader_module(shader_module, None);
+        let (shader_module_reg64, pipeline_reg64) =
+            match create_compute_pipeline_from_spv(&node.device, layout, GEMM_BIAS_ACT_REG64_SPV, "GEMM reg64") {
+                Ok(v) => v,
+                Err(e) => {
+                    unsafe {
+                        node.device.destroy_pipeline(pipeline_tiled16, None);
+                        node.device.destroy_shader_module(shader_module_tiled16, None);
+                        node.device.destroy_pipeline_layout(layout, None);
+                        node.device.destroy_descriptor_set_layout(desc_set_layout, None);
+                    }
+                    return Err(e);
+                }
+            };
+
+        let limits = &node.props.limits;
+        let can_reg128 = limits.max_compute_shared_memory_size >= 16_448
+            && limits.max_compute_work_group_invocations >= 256;
+        let (shader_module_reg128, pipeline_reg128) = if can_reg128 {
+            match create_compute_pipeline_from_spv(&node.device, layout, GEMM_BIAS_ACT_REG128_SPV, "GEMM reg128") {
+                Ok((sm, pipe)) => (Some(sm), Some(pipe)),
+                Err(_) => (None, None),
             }
-            Hc4jError::Device(format!("create_compute_pipelines for GEMM failed: {e:?}"))
-        })?[0];
+        } else {
+            (None, None)
+        };
+
+        let cleanup_pipes = || unsafe {
+            if let Some(p) = pipeline_reg128 {
+                node.device.destroy_pipeline(p, None);
+            }
+            if let Some(sm) = shader_module_reg128 {
+                node.device.destroy_shader_module(sm, None);
+            }
+            node.device.destroy_pipeline(pipeline_reg64, None);
+            node.device.destroy_shader_module(shader_module_reg64, None);
+            node.device.destroy_pipeline(pipeline_tiled16, None);
+            node.device.destroy_shader_module(shader_module_tiled16, None);
+            node.device.destroy_pipeline_layout(layout, None);
+            node.device.destroy_descriptor_set_layout(desc_set_layout, None);
+        };
 
         let pool_sizes = [
             vk::DescriptorPoolSize {
@@ -677,12 +753,7 @@ impl GemmPipeline {
             .pool_sizes(&pool_sizes);
         let desc_pool = unsafe { node.device.create_descriptor_pool(&pool_ci, None) }
             .map_err(|e| {
-                unsafe {
-                    node.device.destroy_pipeline(pipeline, None);
-                    node.device.destroy_pipeline_layout(layout, None);
-                    node.device.destroy_descriptor_set_layout(desc_set_layout, None);
-                    node.device.destroy_shader_module(shader_module, None);
-                }
+                cleanup_pipes();
                 Hc4jError::Device(format!("create_descriptor_pool for GEMM failed: {e}"))
             })?;
 
@@ -691,43 +762,109 @@ impl GemmPipeline {
             .set_layouts(std::slice::from_ref(&desc_set_layout));
         let desc_set = unsafe { node.device.allocate_descriptor_sets(&alloc_info) }
             .map_err(|e| {
-                unsafe {
-                    node.device.destroy_descriptor_pool(desc_pool, None);
-                    node.device.destroy_pipeline(pipeline, None);
-                    node.device.destroy_pipeline_layout(layout, None);
-                    node.device.destroy_descriptor_set_layout(desc_set_layout, None);
-                    node.device.destroy_shader_module(shader_module, None);
-                }
+                unsafe { node.device.destroy_descriptor_pool(desc_pool, None) };
+                cleanup_pipes();
                 Hc4jError::Device(format!("allocate_descriptor_sets for GEMM failed: {e}"))
             })?[0];
 
-        let uniform_buf = alloc_staging(
+        let uniform_buf = match alloc_staging(
             node,
             16,
             vk::BufferUsageFlags::UNIFORM_BUFFER | vk::BufferUsageFlags::TRANSFER_DST,
-        )?;
+        ) {
+            Ok(b) => b,
+            Err(e) => {
+                unsafe { node.device.destroy_descriptor_pool(desc_pool, None) };
+                cleanup_pipes();
+                return Err(e);
+            }
+        };
 
-        let dummy_bias = alloc_device_local(
+        let uniform_ptr = match unsafe {
+            node.device.map_memory(uniform_buf.memory, 0, 16, vk::MemoryMapFlags::empty())
+        } {
+            Ok(p) => SendMutPtr(p as *mut u32),
+            Err(e) => {
+                destroy_buf(node, &uniform_buf);
+                unsafe { node.device.destroy_descriptor_pool(desc_pool, None) };
+                cleanup_pipes();
+                return Err(Hc4jError::Device(format!("map GEMM uniform_buf failed: {e}")));
+            }
+        };
+
+        let dummy_bias = match alloc_device_local(
             node,
             16,
             vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::TRANSFER_DST,
-        )?;
+        ) {
+            Ok(b) => b,
+            Err(e) => {
+                unsafe { node.device.unmap_memory(uniform_buf.memory) };
+                destroy_buf(node, &uniform_buf);
+                unsafe { node.device.destroy_descriptor_pool(desc_pool, None) };
+                cleanup_pipes();
+                return Err(e);
+            }
+        };
+
+        let cb_ai = vk::CommandBufferAllocateInfo::default()
+            .command_pool(node.cmd_pool)
+            .level(vk::CommandBufferLevel::PRIMARY)
+            .command_buffer_count(1);
+        let cb = match unsafe { node.device.allocate_command_buffers(&cb_ai) } {
+            Ok(mut cbs) => cbs.pop().unwrap(),
+            Err(e) => {
+                destroy_buf(node, &dummy_bias);
+                unsafe { node.device.unmap_memory(uniform_buf.memory) };
+                destroy_buf(node, &uniform_buf);
+                unsafe { node.device.destroy_descriptor_pool(desc_pool, None) };
+                cleanup_pipes();
+                return Err(Hc4jError::Device(format!("allocate GEMM command buffer failed: {e}")));
+            }
+        };
+
+        let fence_ci = vk::FenceCreateInfo::default();
+        let fence = match unsafe { node.device.create_fence(&fence_ci, None) } {
+            Ok(f) => f,
+            Err(e) => {
+                unsafe { node.device.free_command_buffers(node.cmd_pool, &[cb]) };
+                destroy_buf(node, &dummy_bias);
+                unsafe { node.device.unmap_memory(uniform_buf.memory) };
+                destroy_buf(node, &uniform_buf);
+                unsafe { node.device.destroy_descriptor_pool(desc_pool, None) };
+                cleanup_pipes();
+                return Err(Hc4jError::Device(format!("create GEMM fence failed: {e}")));
+            }
+        };
 
         Ok(Self {
-            pipeline,
+            pipeline_tiled16,
+            pipeline_reg64,
+            pipeline_reg128,
             layout,
             desc_set_layout,
             desc_pool,
             desc_set,
-            shader_module,
+            shader_module_tiled16,
+            shader_module_reg64,
+            shader_module_reg128,
             uniform_buf,
+            uniform_ptr,
             dummy_bias,
+            cb,
+            fence,
+            bound_descs: None,
         })
+    }
+
+    #[inline]
+    pub fn invalidate_desc_cache(&mut self) {
+        self.bound_descs = None;
     }
 
     #[allow(clippy::too_many_arguments)]
     pub fn dispatch(
-        &self,
+        &mut self,
         node: &GpuNode,
         buf_a: vk::Buffer,
         buf_b: vk::Buffer,
@@ -744,56 +881,73 @@ impl GemmPipeline {
 
         let params: [u32; 4] = [m, n, k, flags];
         unsafe {
-            let ptr = node.device.map_memory(self.uniform_buf.memory, 0, 16, vk::MemoryMapFlags::empty())
-                .map_err(|e| Hc4jError::Device(format!("map uniform_buf failed: {e}")))? as *mut u32;
-            std::ptr::copy_nonoverlapping(params.as_ptr(), ptr, 4);
-            node.device.unmap_memory(self.uniform_buf.memory);
+            std::ptr::copy_nonoverlapping(params.as_ptr(), self.uniform_ptr.0, 4);
         }
 
         let bias_buf = buf_bias.unwrap_or(self.dummy_bias.buffer);
+        let desc_key = (buf_a, buf_b, bias_buf, buf_c);
+        if self.bound_descs != Some(desc_key) {
+            let buf_a_info = vk::DescriptorBufferInfo { buffer: buf_a, offset: 0, range: vk::WHOLE_SIZE };
+            let buf_b_info = vk::DescriptorBufferInfo { buffer: buf_b, offset: 0, range: vk::WHOLE_SIZE };
+            let buf_bias_info = vk::DescriptorBufferInfo { buffer: bias_buf, offset: 0, range: vk::WHOLE_SIZE };
+            let buf_c_info = vk::DescriptorBufferInfo { buffer: buf_c, offset: 0, range: vk::WHOLE_SIZE };
+            let buf_p_info = vk::DescriptorBufferInfo { buffer: self.uniform_buf.buffer, offset: 0, range: 16 };
 
-        let buf_a_info = vk::DescriptorBufferInfo { buffer: buf_a, offset: 0, range: vk::WHOLE_SIZE };
-        let buf_b_info = vk::DescriptorBufferInfo { buffer: buf_b, offset: 0, range: vk::WHOLE_SIZE };
-        let buf_bias_info = vk::DescriptorBufferInfo { buffer: bias_buf, offset: 0, range: vk::WHOLE_SIZE };
-        let buf_c_info = vk::DescriptorBufferInfo { buffer: buf_c, offset: 0, range: vk::WHOLE_SIZE };
-        let buf_p_info = vk::DescriptorBufferInfo { buffer: self.uniform_buf.buffer, offset: 0, range: 16 };
+            let writes = [
+                vk::WriteDescriptorSet::default()
+                    .dst_set(self.desc_set)
+                    .dst_binding(0)
+                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                    .buffer_info(std::slice::from_ref(&buf_a_info)),
+                vk::WriteDescriptorSet::default()
+                    .dst_set(self.desc_set)
+                    .dst_binding(1)
+                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                    .buffer_info(std::slice::from_ref(&buf_b_info)),
+                vk::WriteDescriptorSet::default()
+                    .dst_set(self.desc_set)
+                    .dst_binding(2)
+                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                    .buffer_info(std::slice::from_ref(&buf_bias_info)),
+                vk::WriteDescriptorSet::default()
+                    .dst_set(self.desc_set)
+                    .dst_binding(3)
+                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                    .buffer_info(std::slice::from_ref(&buf_c_info)),
+                vk::WriteDescriptorSet::default()
+                    .dst_set(self.desc_set)
+                    .dst_binding(4)
+                    .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
+                    .buffer_info(std::slice::from_ref(&buf_p_info)),
+            ];
 
-        let writes = [
-            vk::WriteDescriptorSet::default()
-                .dst_set(self.desc_set)
-                .dst_binding(0)
-                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-                .buffer_info(std::slice::from_ref(&buf_a_info)),
-            vk::WriteDescriptorSet::default()
-                .dst_set(self.desc_set)
-                .dst_binding(1)
-                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-                .buffer_info(std::slice::from_ref(&buf_b_info)),
-            vk::WriteDescriptorSet::default()
-                .dst_set(self.desc_set)
-                .dst_binding(2)
-                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-                .buffer_info(std::slice::from_ref(&buf_bias_info)),
-            vk::WriteDescriptorSet::default()
-                .dst_set(self.desc_set)
-                .dst_binding(3)
-                .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
-                .buffer_info(std::slice::from_ref(&buf_c_info)),
-            vk::WriteDescriptorSet::default()
-                .dst_set(self.desc_set)
-                .dst_binding(4)
-                .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
-                .buffer_info(std::slice::from_ref(&buf_p_info)),
-        ];
-
-        unsafe {
-            node.device.update_descriptor_sets(&writes, &[]);
+            unsafe {
+                node.device.update_descriptor_sets(&writes, &[]);
+            }
+            self.bound_descs = Some(desc_key);
         }
 
-        let gx = n.div_ceil(16);
-        let gy = m.div_ceil(16);
+        let max_y = node.props.limits.max_compute_work_group_count[1];
+        let (pipeline, gx, gy, gz) = if k.is_multiple_of(4) && n.is_multiple_of(4) {
+            if let Some(p128) = self.pipeline_reg128.filter(|_| {
+                node.props.device_type == vk::PhysicalDeviceType::DISCRETE_GPU
+                    && m >= 256
+                    && n >= 256
+                    && k >= 64
+            }) {
+                let (gy, gz) = fold_row_tiles(m.div_ceil(128), max_y);
+                (p128, n.div_ceil(128), gy, gz)
+            } else if m >= 64 && n >= 64 && k >= 64 {
+                let (gy, gz) = fold_row_tiles(m.div_ceil(64), max_y);
+                (self.pipeline_reg64, n.div_ceil(64), gy, gz)
+            } else {
+                (self.pipeline_tiled16, n.div_ceil(16), m.div_ceil(16), 1)
+            }
+        } else {
+            (self.pipeline_tiled16, n.div_ceil(16), m.div_ceil(16), 1)
+        };
 
-        one_shot_submit(node, |cb| unsafe {
+        submit_cb_with_fence(node, node.queue, self.cb, self.fence, |cb| unsafe {
             let mem_barrier = vk::MemoryBarrier::default()
                 .src_access_mask(vk::AccessFlags::TRANSFER_WRITE | vk::AccessFlags::SHADER_WRITE)
                 .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE);
@@ -807,7 +961,7 @@ impl GemmPipeline {
                 &[],
             );
 
-            node.device.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.pipeline);
+            node.device.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, pipeline);
             node.device.cmd_bind_descriptor_sets(
                 cb,
                 vk::PipelineBindPoint::COMPUTE,
@@ -816,7 +970,7 @@ impl GemmPipeline {
                 &[self.desc_set],
                 &[],
             );
-            node.device.cmd_dispatch(cb, gx, gy, 1);
+            node.device.cmd_dispatch(cb, gx, gy, gz);
 
             let mem_barrier_after = vk::MemoryBarrier::default()
                 .src_access_mask(vk::AccessFlags::SHADER_WRITE)
@@ -830,18 +984,33 @@ impl GemmPipeline {
                 &[],
                 &[],
             );
-        })
+        })?;
+
+        wait_fence_adaptive(&node.device, self.fence, spin_us_budget())
     }
 
     pub fn destroy(&mut self, node: &GpuNode) {
+        unsafe {
+            node.device.destroy_fence(self.fence, None);
+            node.device.free_command_buffers(node.cmd_pool, &[self.cb]);
+            node.device.unmap_memory(self.uniform_buf.memory);
+        }
         destroy_buf(node, &self.dummy_bias);
         destroy_buf(node, &self.uniform_buf);
         unsafe {
             node.device.destroy_descriptor_pool(self.desc_pool, None);
-            node.device.destroy_pipeline(self.pipeline, None);
+            if let Some(p) = self.pipeline_reg128.take() {
+                node.device.destroy_pipeline(p, None);
+            }
+            if let Some(sm) = self.shader_module_reg128.take() {
+                node.device.destroy_shader_module(sm, None);
+            }
+            node.device.destroy_pipeline(self.pipeline_reg64, None);
+            node.device.destroy_shader_module(self.shader_module_reg64, None);
+            node.device.destroy_pipeline(self.pipeline_tiled16, None);
+            node.device.destroy_shader_module(self.shader_module_tiled16, None);
             node.device.destroy_pipeline_layout(self.layout, None);
             node.device.destroy_descriptor_set_layout(self.desc_set_layout, None);
-            node.device.destroy_shader_module(self.shader_module, None);
         }
     }
 }
