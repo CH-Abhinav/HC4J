@@ -75,7 +75,9 @@ jobs:
         run: cargo build --manifest-path native/Cargo.toml --release --workspace
 
       - name: Run Gradle Java tests, Javadoc, JMH compile, and nativeJar
-        run: ./gradlew :core:test :examples:test :core:javadoc :examples:javadoc :benchmarks:compileJmhJava :core:nativeJar --no-daemon -PskipRustBuild=true
+        run: |
+          chmod +x gradlew
+          ./gradlew :core:test :examples:test :core:javadoc :examples:javadoc :benchmarks:compileJmhJava :core:nativeJar --no-daemon -PskipRustBuild=true
 
       - name: Verify strict java.base JPMS descriptor
         shell: bash
@@ -136,6 +138,10 @@ jobs:
           cargo test --manifest-path native/Cargo.toml -p hc4x-ffi --lib
           cargo test --manifest-path native/Cargo.toml -p hc4x-llm --lib
           cargo test --manifest-path native/Cargo.toml -p hc4x-cli --lib
+
+      - name: Ensure gradlew executable on Unix
+        if: runner.os != 'Windows'
+        run: chmod +x gradlew
 
       - name: Run Gradle cross-OS compilation, Javadoc, and nativeJar
         run: ./gradlew :core:compileJava :core:compileTestJava :core:javadoc :examples:compileJava :benchmarks:compileJmhJava :core:nativeJar --no-daemon -PskipRustBuild=true

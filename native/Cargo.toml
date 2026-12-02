@@ -10,7 +10,6 @@ rust-version = "1.88"
 license = "Apache-2.0"
 authors = ["Abhinav Chinnala <chinnala.abhinav5@gmail.com>"]
 repository = "https://github.com/CH-Abhinav/HC4J"
-homepage = "https://github.com/CH-Abhinav/HC4J"
 keywords = ["gpu", "vulkan", "wgpu", "llm", "tensor"]
 categories = ["science", "hardware-support", "concurrency"]
 

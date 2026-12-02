@@ -132,6 +132,7 @@ jobs:
             jar --create --file "out/jars/${JAR_NAME}" -C out/natives META-INF
             (cd out/jars && shasum -a 256 "${JAR_NAME}" > "${JAR_NAME}.sha256")
           else
+            chmod +x gradlew
             ./gradlew :core:nativeJar --no-daemon -PskipRustBuild=true
             cp core/build/libs/hc4j-*-${{ matrix.classifier }}.jar* out/jars/
           fi
@@ -191,6 +192,7 @@ jobs:
           cp release-artifacts/jars/* release-final/jars/
           cp release-artifacts/wheels/* release-final/wheels/
 
+          chmod +x gradlew
           ./gradlew :core:jar :core:bundleAllJar :core:sourcesJar :core:javadocJar --no-daemon \
             -PskipRustBuild=true \
             -PnativesBundleDir=release-artifacts/natives \
@@ -220,19 +222,27 @@ jobs:
           files: release-bundle/*
 
       - name: Publish hc4py wheels to PyPI
-        if: startsWith(github.ref, 'refs/tags/v') && secrets.PYPI_API_TOKEN != ''
+        if: startsWith(github.ref, 'refs/tags/v')
         env:
           TWINE_USERNAME: __token__
           TWINE_PASSWORD: ${{ secrets.PYPI_API_TOKEN }}
         run: |
+          if [ -z "${TWINE_PASSWORD:-}" ]; then
+            echo "PYPI_API_TOKEN secret not set; skipping PyPI upload."
+            exit 0
+          fi
           python3 -m pip install --upgrade twine
           python3 -m twine upload release-final/wheels/*.whl
 
       - name: Publish Rust crates to crates.io in dependency order
-        if: startsWith(github.ref, 'refs/tags/v') && secrets.CARGO_REGISTRY_TOKEN != ''
+        if: startsWith(github.ref, 'refs/tags/v')
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
         run: |
+          if [ -z "${CARGO_REGISTRY_TOKEN:-}" ]; then
+            echo "CARGO_REGISTRY_TOKEN secret not set; skipping crates.io publish."
+            exit 0
+          fi
           cargo publish --manifest-path native/Cargo.toml -p hc4rs
           sleep 30
           cargo publish --manifest-path native/Cargo.toml -p hc4x-llm
@@ -240,12 +250,16 @@ jobs:
           cargo publish --manifest-path native/Cargo.toml -p hc4x-cli
 
       - name: Stage & upload signed Maven Central Portal bundle
-        if: startsWith(github.ref, 'refs/tags/v') && secrets.ORG_GRADLE_PROJECT_signingKey != '' && secrets.CENTRAL_TOKEN != ''
+        if: startsWith(github.ref, 'refs/tags/v')
         env:
           ORG_GRADLE_PROJECT_signingKey: ${{ secrets.ORG_GRADLE_PROJECT_signingKey }}
           ORG_GRADLE_PROJECT_signingPassword: ${{ secrets.ORG_GRADLE_PROJECT_signingPassword }}
           CENTRAL_TOKEN: ${{ secrets.CENTRAL_TOKEN }}
         run: |
+          if [ -z "${ORG_GRADLE_PROJECT_signingKey:-}" ] || [ -z "${CENTRAL_TOKEN:-}" ]; then
+            echo "Signing key or CENTRAL_TOKEN secret not set; skipping Maven Central upload."
+            exit 0
+          fi
           ./gradlew :core:publishMavenJavaPublicationToStagingBundleRepository --no-daemon \
             -PskipRustBuild=true \
             -PnativesBundleDir=release-artifacts/natives \

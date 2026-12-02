@@ -180,8 +180,8 @@ pub fn plan_roles(
 
     let mut active_tp_gpus = Vec::new();
     let mut pruned_gpus = HashSet::new();
-    for i in 0..n {
-        if tp_plan.allocations[i].units > 0 {
+    for (i, alloc) in tp_plan.allocations.iter().take(n).enumerate() {
+        if alloc.units > 0 {
             active_tp_gpus.push(i);
         } else {
             pruned_gpus.insert(i);
