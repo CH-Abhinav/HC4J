@@ -111,4 +111,18 @@ class FusedExprTest {
             }
         }
     }
+
+    @Test
+    @DisplayName("FusedExpr deduplicates repeated non-contiguous input views cleanly")
+    void testRepeatedNonContiguousViewDeduplication() {
+        GpuTestSupport.assumeGpuAvailable();
+
+        float[] rawData = {1f, 2f, 3f, 4f, 5f, 6f};
+        try (Tensor raw = Tensor.fromArray(rawData, 2, 3);
+             Tensor t = raw.transpose();
+             Tensor r = t.lazy().mul(t).add(t).eval()) {
+            float[] expected = {1f + 1f, 16f + 4f, 4f + 2f, 25f + 5f, 9f + 3f, 36f + 6f};
+            TestAssertions.assertArrayClose(expected, r.toFloatArray(), 1e-4f, 1e-4f);
+        }
+    }
 }

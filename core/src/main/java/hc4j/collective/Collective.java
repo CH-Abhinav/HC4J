@@ -90,10 +90,11 @@ public final class Collective implements AutoCloseable {
     private final int ranks;
     private final AtomicBoolean closed = new AtomicBoolean(false);
     private final Cleaner.Cleanable cleanable;
-    private List<Link> topology;
-    private List<DeviceProfile> deviceProfiles;
-    private List<Integer> ringOrder;
-    private List<Island> islands;
+    private final Object cacheLock = new Object();
+    private volatile List<Link> topology;
+    private volatile List<DeviceProfile> deviceProfiles;
+    private volatile List<Integer> ringOrder;
+    private volatile List<Island> islands;
 
     private Collective(long handle, int ranks) {
         this.handle = handle;
@@ -162,26 +163,35 @@ public final class Collective implements AutoCloseable {
 
     public List<Link> topology() {
         ensureOpen();
-        if (topology != null) {
-            return topology;
+        List<Link> cached = topology;
+        if (cached != null) {
+            return cached;
         }
-        int count = NativeEngine.collectiveLinkCount(handle);
-        List<Link> links = new ArrayList<>(count);
-        try (Arena arena = Arena.ofConfined()) {
-            MemorySegment slot = arena.allocate(LINK_LAYOUT);
-            for (int i = 0; i < count; i++) {
-                NativeEngine.collectiveLink(handle, i, slot);
-                links.add(new Link(
-                        slot.get(JAVA_INT, 0),
-                        slot.get(JAVA_INT, 4),
-                        slot.get(JAVA_DOUBLE, 8),
-                        Transport.of(slot.get(JAVA_INT, 16)),
-                        slot.get(JAVA_INT, 20) != 0,
-                        slot.get(JAVA_DOUBLE, 24)));
+        synchronized (cacheLock) {
+            cached = topology;
+            if (cached != null) {
+                return cached;
             }
+            ensureOpen();
+            int count = NativeEngine.collectiveLinkCount(handle);
+            List<Link> links = new ArrayList<>(count);
+            try (Arena arena = Arena.ofConfined()) {
+                MemorySegment slot = arena.allocate(LINK_LAYOUT);
+                for (int i = 0; i < count; i++) {
+                    NativeEngine.collectiveLink(handle, i, slot);
+                    links.add(new Link(
+                            slot.get(JAVA_INT, 0),
+                            slot.get(JAVA_INT, 4),
+                            slot.get(JAVA_DOUBLE, 8),
+                            Transport.of(slot.get(JAVA_INT, 16)),
+                            slot.get(JAVA_INT, 20) != 0,
+                            slot.get(JAVA_DOUBLE, 24)));
+                }
+            }
+            cached = List.copyOf(links);
+            topology = cached;
+            return cached;
         }
-        topology = List.copyOf(links);
-        return topology;
     }
 
     private static String deviceTypeString(int type) {
@@ -202,27 +212,36 @@ public final class Collective implements AutoCloseable {
      */
     public List<DeviceProfile> deviceProfiles() {
         ensureOpen();
-        if (deviceProfiles != null) {
-            return deviceProfiles;
+        List<DeviceProfile> cached = deviceProfiles;
+        if (cached != null) {
+            return cached;
         }
-        List<DeviceProfile> profiles = new ArrayList<>(ranks);
-        try (Arena arena = Arena.ofConfined()) {
-            MemorySegment slot = arena.allocate(DEVICE_PROFILE_LAYOUT);
-            for (int i = 0; i < ranks; i++) {
-                NativeEngine.collectiveDeviceProfile(handle, i, slot);
-                int rank = slot.get(JAVA_INT, 0);
-                int vendorId = slot.get(JAVA_INT, 4);
-                int deviceId = slot.get(JAVA_INT, 8);
-                String typeStr = deviceTypeString(slot.get(JAVA_INT, 12));
-                long vram = slot.get(JAVA_LONG, 16);
-                double gflops = slot.get(JAVA_DOUBLE, 24);
-                double vramBw = slot.get(JAVA_DOUBLE, 32);
-                String name = deviceName(i);
-                profiles.add(new DeviceProfile(rank, name, typeStr, vendorId, deviceId, vram, gflops, vramBw));
+        synchronized (cacheLock) {
+            cached = deviceProfiles;
+            if (cached != null) {
+                return cached;
             }
+            ensureOpen();
+            List<DeviceProfile> profiles = new ArrayList<>(ranks);
+            try (Arena arena = Arena.ofConfined()) {
+                MemorySegment slot = arena.allocate(DEVICE_PROFILE_LAYOUT);
+                for (int i = 0; i < ranks; i++) {
+                    NativeEngine.collectiveDeviceProfile(handle, i, slot);
+                    int rank = slot.get(JAVA_INT, 0);
+                    int vendorId = slot.get(JAVA_INT, 4);
+                    int deviceId = slot.get(JAVA_INT, 8);
+                    String typeStr = deviceTypeString(slot.get(JAVA_INT, 12));
+                    long vram = slot.get(JAVA_LONG, 16);
+                    double gflops = slot.get(JAVA_DOUBLE, 24);
+                    double vramBw = slot.get(JAVA_DOUBLE, 32);
+                    String name = deviceName(i);
+                    profiles.add(new DeviceProfile(rank, name, typeStr, vendorId, deviceId, vram, gflops, vramBw));
+                }
+            }
+            cached = List.copyOf(profiles);
+            deviceProfiles = cached;
+            return cached;
         }
-        deviceProfiles = List.copyOf(profiles);
-        return deviceProfiles;
     }
 
     /**
@@ -233,19 +252,28 @@ public final class Collective implements AutoCloseable {
      */
     public List<Integer> ringOrder() {
         ensureOpen();
-        if (ringOrder != null) {
-            return ringOrder;
+        List<Integer> cached = ringOrder;
+        if (cached != null) {
+            return cached;
         }
-        List<Integer> order = new ArrayList<>(ranks);
-        try (Arena arena = Arena.ofConfined()) {
-            MemorySegment buf = arena.allocate((long) ranks * 4);
-            int count = NativeEngine.collectiveRingOrder(handle, buf, ranks);
-            for (int i = 0; i < count; i++) {
-                order.add(buf.get(JAVA_INT, (long) i * 4));
+        synchronized (cacheLock) {
+            cached = ringOrder;
+            if (cached != null) {
+                return cached;
             }
+            ensureOpen();
+            List<Integer> order = new ArrayList<>(ranks);
+            try (Arena arena = Arena.ofConfined()) {
+                MemorySegment buf = arena.allocate((long) ranks * 4);
+                int count = NativeEngine.collectiveRingOrder(handle, buf, ranks);
+                for (int i = 0; i < count; i++) {
+                    order.add(buf.get(JAVA_INT, (long) i * 4));
+                }
+            }
+            cached = List.copyOf(order);
+            ringOrder = cached;
+            return cached;
         }
-        ringOrder = List.copyOf(order);
-        return ringOrder;
     }
 
     /**
@@ -256,28 +284,37 @@ public final class Collective implements AutoCloseable {
      */
     public List<Island> islands() {
         ensureOpen();
-        if (islands != null) {
-            return islands;
+        List<Island> cached = islands;
+        if (cached != null) {
+            return cached;
         }
-        int count = NativeEngine.collectiveIslandCount(handle);
-        List<Island> islandList = new ArrayList<>(count);
-        try (Arena arena = Arena.ofConfined()) {
-            MemorySegment headerSlot = arena.allocate(ISLAND_HEADER_LAYOUT);
-            MemorySegment ranksSlot = arena.allocate((long) ranks * 4);
-            for (int i = 0; i < count; i++) {
-                int memberCount = NativeEngine.collectiveIsland(handle, i, headerSlot, ranksSlot, ranks);
-                int id = headerSlot.get(JAVA_INT, 0);
-                int leader = headerSlot.get(JAVA_INT, 4);
-                Transport tr = Transport.of(headerSlot.get(JAVA_INT, 8));
-                List<Integer> members = new ArrayList<>(memberCount);
-                for (int m = 0; m < memberCount; m++) {
-                    members.add(ranksSlot.get(JAVA_INT, (long) m * 4));
-                }
-                islandList.add(new Island(id, leader, members, tr));
+        synchronized (cacheLock) {
+            cached = islands;
+            if (cached != null) {
+                return cached;
             }
+            ensureOpen();
+            int count = NativeEngine.collectiveIslandCount(handle);
+            List<Island> islandList = new ArrayList<>(count);
+            try (Arena arena = Arena.ofConfined()) {
+                MemorySegment headerSlot = arena.allocate(ISLAND_HEADER_LAYOUT);
+                MemorySegment ranksSlot = arena.allocate((long) ranks * 4);
+                for (int i = 0; i < count; i++) {
+                    int memberCount = NativeEngine.collectiveIsland(handle, i, headerSlot, ranksSlot, ranks);
+                    int id = headerSlot.get(JAVA_INT, 0);
+                    int leader = headerSlot.get(JAVA_INT, 4);
+                    Transport tr = Transport.of(headerSlot.get(JAVA_INT, 8));
+                    List<Integer> members = new ArrayList<>(memberCount);
+                    for (int m = 0; m < memberCount; m++) {
+                        members.add(ranksSlot.get(JAVA_INT, (long) m * 4));
+                    }
+                    islandList.add(new Island(id, leader, members, tr));
+                }
+            }
+            cached = List.copyOf(islandList);
+            islands = cached;
+            return cached;
         }
-        islands = List.copyOf(islandList);
-        return islands;
     }
 
     /**

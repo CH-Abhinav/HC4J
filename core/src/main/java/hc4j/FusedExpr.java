@@ -199,6 +199,7 @@ public final class FusedExpr {
 
         List<Tensor> temporaryCopies = new ArrayList<>();
         try {
+            IdentityHashMap<Tensor, Tensor> normalizedInputs = new IdentityHashMap<>();
             IdentityHashMap<Tensor, Integer> inputs = new IdentityHashMap<>();
             int[] program = new int[words];
             int pc = 0;
@@ -213,17 +214,22 @@ public final class FusedExpr {
                 }
                 switch ((Node) item) {
                     case Load(Tensor t) -> {
-                        access.ensureOpen(t);
-                        Tensor effective = t;
-                        if (access.getVramId(effective) == access.getVramId(res) && !access.hasIdenticalLayout(effective, res)) {
-                            effective = effective.copy();
-                            temporaryCopies.add(effective);
-                        } else if (!effective.isContiguous() || access.elementOffset(effective) != 0) {
-                            effective = effective.contiguous();
-                            temporaryCopies.add(effective);
+                        Tensor effective = normalizedInputs.get(t);
+                        if (effective == null) {
+                            access.ensureOpen(t);
+                            ValidUtil.requireOperandF32("fusion input", t.getDType());
+                            ValidUtil.requireSameShape(shape, access.getShapeUnsafe(t));
+                            effective = t;
+                            if (access.getVramId(effective) == access.getVramId(res)
+                                    && !access.hasIdenticalLayout(effective, res)) {
+                                effective = effective.copy();
+                                temporaryCopies.add(effective);
+                            } else if (!effective.isContiguous() || access.elementOffset(effective) != 0) {
+                                effective = effective.contiguous();
+                                temporaryCopies.add(effective);
+                            }
+                            normalizedInputs.put(t, effective);
                         }
-                        ValidUtil.requireOperandF32("fusion input", effective.getDType());
-                        ValidUtil.requireSameShape(shape, access.getShapeUnsafe(effective));
                         int k = inputs.computeIfAbsent(effective, unused -> inputs.size());
                         program[pc++] = word(LOAD, k);
                     }

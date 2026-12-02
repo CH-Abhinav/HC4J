@@ -87,27 +87,29 @@ public final class DistributedExecutor {
 
         long startWall = System.nanoTime();
 
-        Tensor contigA = a.isContiguous() ? a : a.contiguous();
-        Tensor contigB = b.isContiguous() ? b : b.contiguous();
+        if (a.getDType() != DType.f32 || b.getDType() != DType.f32) {
+            throw new IllegalArgumentException(
+                    "matmul supports only f32 tensors, got A=" + a.getDType() + ", B=" + b.getDType());
+        }
 
         List<Integer> executedGpuRanks = new ArrayList<>();
         List<Integer> prunedRanks = new ArrayList<>();
         long cpuUnits = 0L;
 
         List<CollectiveBuffer> activeBuffers = Collections.synchronizedList(new ArrayList<>());
-        MemorySegment outSeg;
 
         long computeStart = System.nanoTime();
+        Tensor resultTensor;
 
         try (Arena stageArena = Arena.ofShared();
              ExecutorService executor = Executors.newVirtualThreadPerTaskExecutor()) {
 
             MemorySegment aSeg = stageArena.allocate((long) m * k * 4L, 16);
             MemorySegment bSeg = stageArena.allocate((long) k * n * 4L, 16);
-            outSeg = Arena.ofAuto().allocate((long) m * n * 4L, 16);
+            MemorySegment outSeg = stageArena.allocate((long) m * n * 4L, 16);
 
-            contigA.copyTo(aSeg);
-            contigB.copyTo(bSeg);
+            copyContiguousF32(a, aSeg);
+            copyContiguousF32(b, bSeg);
 
             List<CompletableFuture<Void>> futures = new ArrayList<>();
             int rowOffset = 0;
@@ -163,6 +165,7 @@ public final class DistributedExecutor {
             for (CompletableFuture<Void> f : futures) {
                 f.join();
             }
+            resultTensor = Tensor.fromSegment(outSeg, DType.f32, m, n);
         } finally {
             for (CollectiveBuffer bRem : activeBuffers) {
                 try { bRem.close(); } catch (Throwable ignored) {}
@@ -187,8 +190,17 @@ public final class DistributedExecutor {
                 cpuUnits
         );
 
-        Tensor resultTensor = Tensor.fromSegment(outSeg, DType.f32, m, n);
         return new DistributedResult<>(resultTensor, report);
+    }
+
+    private static void copyContiguousF32(Tensor src, MemorySegment dst) {
+        if (src.isContiguous()) {
+            src.copyTo(dst);
+            return;
+        }
+        try (Tensor contig = src.contiguous()) {
+            contig.copyTo(dst);
+        }
     }
 
     /**

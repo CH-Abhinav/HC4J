@@ -62,6 +62,11 @@ class SliceTest {
         assertEquals(3, atPositive.start());
         assertEquals(4, atPositive.stop());
         assertEquals(1, atPositive.step());
+
+        Slice atMax = Slice.at(Integer.MAX_VALUE);
+        assertEquals(Integer.MAX_VALUE, atMax.start());
+        assertEquals(Slice.UNBOUNDED_STOP, atMax.stop());
+        assertEquals(0, atMax.resolve(10).length());
     }
 
     @Test

@@ -127,13 +127,10 @@ public record Slice(int start, int stop, int step) {
      * @return slice selecting the element at {@code index}
      */
     public static Slice at(int index) {
-        if (index == -1) {
-            return new Slice(-1, UNBOUNDED_STOP, 1);
-        } else if (index < -1) {
-            return new Slice(index, index + 1, 1);
-        } else {
-            return new Slice(index, index + 1, 1);
+        if (index == -1 || index == Integer.MAX_VALUE) {
+            return new Slice(index, UNBOUNDED_STOP, 1);
         }
+        return new Slice(index, index + 1, 1);
     }
 
     /**

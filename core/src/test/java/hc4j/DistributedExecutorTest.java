@@ -800,6 +800,118 @@ class DistributedExecutorTest {
                     TestAssertions.assertArrayClose(refSwiglu, out.toFloatArray(), 1e-4f, 1e-4f);
                 }
                 assertEquals(1L, swiglu.weightUploadCount());
+
+                // Batch-shrinking: larger batch followed by smaller M=1 decode step must not crash
+                int largeM = 6;
+                float[] largeXData = generateDeterministicFloats(largeM * dIn, 950);
+                try (Tensor largeX = Tensor.fromArray(largeXData, largeM, dIn);
+                     Tensor largeOut = swiglu.forward(largeX)) {
+                    assertEquals(largeM, largeOut.getShape()[0]);
+                    assertEquals(dOut, largeOut.getShape()[1]);
+                }
+
+                float[] shrinkXData = generateDeterministicFloats(dIn, 960);
+                float[] refShrink = new float[dOut];
+                float[] hidden = new float[h];
+                for (int j = 0; j < h; j++) {
+                    float gSum = 0.0f;
+                    float uSum = 0.0f;
+                    for (int p = 0; p < dIn; p++) {
+                        gSum += shrinkXData[p] * wgData[j * dIn + p];
+                        uSum += shrinkXData[p] * wuData[j * dIn + p];
+                    }
+                    hidden[j] = applyActivation(gSum, Activation.SILU) * uSum;
+                }
+                for (int c = 0; c < dOut; c++) {
+                    float dSum = 0.0f;
+                    for (int j = 0; j < h; j++) {
+                        dSum += hidden[j] * wdData[c * h + j];
+                    }
+                    refShrink[c] = dSum;
+                }
+                try (Tensor smallX = Tensor.fromArray(shrinkXData, 1, dIn);
+                     Tensor smallOut = swiglu.forward(smallX)) {
+                    TestAssertions.assertArrayClose(refShrink, smallOut.toFloatArray(), 1e-4f, 1e-4f);
+                }
+            }
+        }
+    }
+
+    @Test
+    @DisplayName("DistributedExecutor.matmul handles non-contiguous inputs with zero VRAM leak and rejects non-f32")
+    void testNonContiguousMatmulZeroLeakAndDTypeGuard() {
+        try (Collective ring = Collective.open(2)) {
+            int m = 4;
+            int k = 6;
+            int n = 4;
+            float[] rawA = generateDeterministicFloats(k * m, 1101);
+            float[] rawB = generateDeterministicFloats(n * k, 1102);
+
+            try (Tensor aBase = Tensor.fromArray(rawA, k, m);
+                 Tensor bBase = Tensor.fromArray(rawB, n, k);
+                 Tensor aT = aBase.transpose();
+                 Tensor bT = bBase.transpose();
+                 Tensor ref = aT.matmul(bT)) {
+                WorkloadPlan plan = new WorkloadPlan(
+                        m,
+                        List.of(new ShardAllocation(0, 2, 0.5, 0.0, 0L, false),
+                                new ShardAllocation(1, 2, 0.5, 0.0, 0L, false)),
+                        List.of(0, 1),
+                        0.0, 0.0, 0.0);
+                try (Tensor out = DistributedExecutor.matmul(ring, aT, bT, plan).value()) {
+                    TestAssertions.assertArrayClose(ref.toFloatArray(), out.toFloatArray(), 1e-4f, 1e-4f);
+                }
+
+                try (Tensor f16B = bT.cast(DType.f16)) {
+                    assertThrowsWithMessage(IllegalArgumentException.class,
+                            () -> DistributedExecutor.matmul(ring, aT, f16B, plan),
+                            "matmul supports only f32 tensors");
+                }
+            }
+        }
+    }
+
+    @Test
+    @DisplayName("SplitKvSession guards non-f32 dtypes and supports non-contiguous KV slices")
+    void testSplitKvNonContiguousSliceAndDTypeGuard() {
+        try (Collective ring = Collective.open(2)) {
+            int numHeads = 4;
+            int numKvHeads = 2;
+            int maxTokens = 16;
+            int totalTokens = 10;
+            int headDim = 8;
+            float scale = (float) (1.0 / Math.sqrt(headDim));
+
+            float[] kFullData = generateDeterministicFloats(numKvHeads * maxTokens * headDim, 1201);
+            float[] vFullData = generateDeterministicFloats(numKvHeads * maxTokens * headDim, 1202);
+            float[] qData = generateDeterministicFloats(numHeads * headDim, 1203);
+
+            RolePlan rolePlan = new RolePlan(
+                    new WorkloadPlan(0, List.of(), List.of(), 0.0, 0.0, 0.0),
+                    List.of(new SplitKvAssignment(0, DeviceRole.TENSOR_PARALLEL, 5, 0.0, 0.0, 0.0, 0L),
+                            new SplitKvAssignment(1, DeviceRole.SPLIT_KV_RECLAIMED, 5, 0.0, 0.0, 0.0, 0L)),
+                    0.0, 0.0, totalTokens, 1, false, "SplitKvNonContig");
+
+            try (Tensor kFull = Tensor.fromArray(kFullData, numKvHeads, maxTokens, headDim);
+                 Tensor vFull = Tensor.fromArray(vFullData, numKvHeads, maxTokens, headDim);
+                 Tensor kActive = kFull.slice(Slice.all(), Slice.to(totalTokens), Slice.all());
+                 Tensor vActive = vFull.slice(Slice.all(), Slice.to(totalTokens), Slice.all());
+                 Tensor q = Tensor.fromArray(qData, numHeads, headDim);
+                 Tensor kF16 = kActive.cast(DType.f16);
+                 SplitKvSession session = SplitKvSession.open(ring, rolePlan, numHeads, numKvHeads, headDim, kActive, vActive)) {
+
+                try (Tensor out = session.attend(q, scale).value();
+                     Tensor kActiveContig = kActive.contiguous();
+                     Tensor vActiveContig = vActive.contiguous()) {
+                    float[] cpuRef = cpuReferenceAttention(
+                            qData, kActiveContig.toFloatArray(), vActiveContig.toFloatArray(),
+                            numHeads, numKvHeads, headDim, totalTokens, scale);
+                    TestAssertions.assertArrayClose(cpuRef, out.toFloatArray(), 1e-4f, 1e-4f);
+                }
+
+                assertThrowsWithMessage(IllegalArgumentException.class,
+                        () -> SplitKvSession.open(ring, rolePlan, numHeads, numKvHeads, headDim, kF16, vActive),
+                        "SplitKvSession requires f32 KV caches");
             }
         }
     }

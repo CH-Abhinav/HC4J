@@ -428,13 +428,41 @@ fn both_grid_paths_fold_past_the_67m_workgroup_limit() {
 
     let shape = [n as u32];
     let unit = [1u32];
+    let max_binding = get_engine().unwrap().limits.max_storage_buffer_binding_size;
     let status = unsafe { dispatch_exp_f32(a, out, 1, shape.as_ptr(), unit.as_ptr(), unit.as_ptr(), n, 0) };
-    assert_eq!(status, 0);
-    let got = download(out, n);
-    let bad = (0..n).filter(|&i| (got[i] - host[i].exp()).abs() > 1e-5).count();
-    assert_eq!(bad, 0, "strided: {bad} wrong elements");
-    free(a);
-    free(out);
+    if (n as u64) * 4 <= max_binding {
+        assert_eq!(status, 0);
+        let got = download(out, n);
+        let bad = (0..n).filter(|&i| (got[i] - host[i].exp()).abs() > 1e-5).count();
+        assert_eq!(bad, 0, "strided: {bad} wrong elements");
+        free(a);
+        free(out);
+    } else {
+        assert_eq!(
+            status,
+            crate::engine::error::HC4J_ERR_UNSUPPORTED,
+            "strided dispatch above max_storage_buffer_binding_size must report UNSUPPORTED"
+        );
+        free(a);
+        free(out);
+
+        // Still verify strided 2D-grid folding (> 65,535 workgroups * 256 threads = 16,776,960 elems)
+        // at a size that fits the adapter's storage-binding limit (e.g. Mesa Lavapipe's 128 MiB cap).
+        let strided_n = ((max_binding / 4) as usize).min(17_000_000usize);
+        assert!(strided_n > 65_535 * 256, "max_binding too small for strided grid-fold test: {max_binding}");
+        let sa = upload(&host[..strided_n]);
+        let sout = hc4j_gpu_alloc_uninit(strided_n);
+        let s_shape = [strided_n as u32];
+        let s_status = unsafe {
+            dispatch_exp_f32(sa, sout, 1, s_shape.as_ptr(), unit.as_ptr(), unit.as_ptr(), strided_n, 0)
+        };
+        assert_eq!(s_status, 0);
+        let s_got = download(sout, strided_n);
+        let s_bad = (0..strided_n).filter(|&i| (s_got[i] - host[i].exp()).abs() > 1e-5).count();
+        assert_eq!(s_bad, 0, "strided folded: {s_bad} wrong elements");
+        free(sa);
+        free(sout);
+    }
 }
 
 #[test]

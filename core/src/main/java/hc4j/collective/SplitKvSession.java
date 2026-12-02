@@ -161,6 +161,12 @@ public final class SplitKvSession implements AutoCloseable {
                     + rolePlan.totalKvTokens() + ")");
         }
 
+        if (fullKCache.getDType() != DType.f32 || fullVCache.getDType() != DType.f32) {
+            throw new IllegalArgumentException(
+                    "SplitKvSession requires f32 KV caches, got K=" + fullKCache.getDType()
+                            + ", V=" + fullVCache.getDType());
+        }
+
         List<GpuWorker> gpus = new ArrayList<>();
         CpuWorker cpu = null;
         Arena cpuSharedArena = Arena.ofShared();
@@ -169,8 +175,8 @@ public final class SplitKvSession implements AutoCloseable {
             long totalBytes = (long) numKvHeads * totalTokens * headDim * 4L;
             MemorySegment fullKSeg = stageArena.allocate(totalBytes, 16);
             MemorySegment fullVSeg = stageArena.allocate(totalBytes, 16);
-            fullKCache.copyTo(fullKSeg);
-            fullVCache.copyTo(fullVSeg);
+            copyF32ToSegment(fullKCache, fullKSeg);
+            copyF32ToSegment(fullVCache, fullVSeg);
 
             int currentToken = 0;
             for (SplitKvAssignment assignment : rolePlan.splitKvAssignments()) {
@@ -206,16 +212,30 @@ public final class SplitKvSession implements AutoCloseable {
                         MemorySegment.copy(fullVSeg, srcOff, vShard, dstOff, copyBytes);
                     }
 
-                    CollectiveBuffer kBuf = collective.allocate(rank, (long) numKvHeads * tokens * headDim);
-                    CollectiveBuffer vBuf = collective.allocate(rank, (long) numKvHeads * tokens * headDim);
-                    CollectiveBuffer qBuf = collective.allocate(rank, (long) numHeads * headDim);
-                    CollectiveBuffer outOBuf = collective.allocate(rank, (long) numHeads * headDim);
-                    CollectiveBuffer outStatsBuf = collective.allocate(rank, (long) numHeads * 2);
+                    CollectiveBuffer kBuf = null;
+                    CollectiveBuffer vBuf = null;
+                    CollectiveBuffer qBuf = null;
+                    CollectiveBuffer outOBuf = null;
+                    CollectiveBuffer outStatsBuf = null;
+                    try {
+                        kBuf = collective.allocate(rank, (long) numKvHeads * tokens * headDim);
+                        vBuf = collective.allocate(rank, (long) numKvHeads * tokens * headDim);
+                        qBuf = collective.allocate(rank, (long) numHeads * headDim);
+                        outOBuf = collective.allocate(rank, (long) numHeads * headDim);
+                        outStatsBuf = collective.allocate(rank, (long) numHeads * 2);
 
-                    kBuf.write(kShard);
-                    vBuf.write(vShard);
+                        kBuf.write(kShard);
+                        vBuf.write(vShard);
 
-                    gpus.add(new GpuWorker(rank, tokenStart, tokens, kBuf, vBuf, qBuf, outOBuf, outStatsBuf));
+                        gpus.add(new GpuWorker(rank, tokenStart, tokens, kBuf, vBuf, qBuf, outOBuf, outStatsBuf));
+                    } catch (Throwable allocErr) {
+                        closeQuietly(outStatsBuf);
+                        closeQuietly(outOBuf);
+                        closeQuietly(qBuf);
+                        closeQuietly(vBuf);
+                        closeQuietly(kBuf);
+                        throw allocErr;
+                    }
                 }
             }
         } catch (Throwable t) {
@@ -247,6 +267,9 @@ public final class SplitKvSession implements AutoCloseable {
         long startWall = System.nanoTime();
 
         int[] qShape = q.getShape();
+        if (q.getDType() != DType.f32) {
+            throw new IllegalArgumentException("SplitKvSession requires f32 query tensor, got " + q.getDType());
+        }
         if (qShape.length != 2 || qShape[0] != numHeads || qShape[1] != headDim) {
             long totalQElements = 1;
             for (int s : qShape) totalQElements *= s;
@@ -268,7 +291,7 @@ public final class SplitKvSession implements AutoCloseable {
 
             long qBytes = (long) numHeads * headDim * 4L;
             MemorySegment qSeg = qArena.allocate(qBytes, 16);
-            q.copyTo(qSeg);
+            copyF32ToSegment(q, qSeg);
 
             List<CompletableFuture<WorkerResult>> futures = new ArrayList<>();
 
@@ -314,8 +337,13 @@ public final class SplitKvSession implements AutoCloseable {
                 wIdx++;
             }
         }
-        MemorySegment outSeg = Arena.ofAuto().allocate((long) numHeads * headDim * 4L, 16);
-        NativeOptimizerBridge.mergeSplitKvF32(numHeads, headDim, partialsO, partialsStats, outSeg);
+
+        Tensor resultTensor;
+        try (Arena outArena = Arena.ofConfined()) {
+            MemorySegment outSeg = outArena.allocate((long) numHeads * headDim * 4L, 16);
+            NativeOptimizerBridge.mergeSplitKvF32(numHeads, headDim, partialsO, partialsStats, outSeg);
+            resultTensor = Tensor.fromSegment(outSeg, DType.f32, numHeads, headDim);
+        }
 
         long endWall = System.nanoTime();
 
@@ -341,8 +369,26 @@ public final class SplitKvSession implements AutoCloseable {
                 cpuUnits
         );
 
-        Tensor resultTensor = Tensor.fromSegment(outSeg, DType.f32, numHeads, headDim);
         return new DistributedResult<>(resultTensor, report);
+    }
+
+    private static void copyF32ToSegment(Tensor src, MemorySegment dst) {
+        if (src.isContiguous()) {
+            src.copyTo(dst);
+            return;
+        }
+        try (Tensor contig = src.contiguous()) {
+            contig.copyTo(dst);
+        }
+    }
+
+    private static void closeQuietly(CollectiveBuffer buf) {
+        if (buf != null) {
+            try {
+                buf.close();
+            } catch (Throwable ignored) {
+            }
+        }
     }
 
     private static WorkerResult computeCpuAttention(MemorySegment qSeg, CpuWorker cpu, int numHeads,
