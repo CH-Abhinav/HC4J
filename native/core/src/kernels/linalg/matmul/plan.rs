@@ -103,7 +103,9 @@ impl Caps {
             _ => None,
         });
         Self {
-            subgroups: engine.features.subgroups,
+            subgroups: engine.features.subgroups
+                && engine.features.subgroup_min_size == 32
+                && engine.features.subgroup_max_size == 32,
             workgroup_storage: engine.limits.max_compute_workgroup_storage_size,
             invocations: engine.limits.max_compute_invocations_per_workgroup,
             discrete: engine.adapter_info.device_type == wgpu::DeviceType::DiscreteGpu,

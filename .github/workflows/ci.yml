@@ -52,6 +52,13 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers libvulkan1 vulkan-tools
+          LVP_ICD="$(ls /usr/share/vulkan/icd.d/lvp_icd*.json 2>/dev/null | head -n1 || true)"
+          echo "Detected Lavapipe ICD: ${LVP_ICD:-none}"
+          if [ -n "$LVP_ICD" ]; then
+            echo "VK_ICD_FILENAMES=$LVP_ICD" >> "$GITHUB_ENV"
+            echo "VK_DRIVER_FILES=$LVP_ICD" >> "$GITHUB_ENV"
+          fi
+          vulkaninfo --summary || true
 
       - name: Install Rust stable toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -69,7 +76,21 @@ jobs:
       - run: python3 -m pip install --upgrade numpy
 
       - name: Run full Rust workspace tests on Lavapipe GPU
-        run: cargo test --manifest-path native/Cargo.toml --workspace -- --test-threads=1
+        shell: bash
+        run: |
+          set -o pipefail
+          rc=0
+          cargo test --manifest-path native/Cargo.toml --workspace -- --test-threads=1 2>&1 | tee /tmp/lavapipe-tests.log || rc=$?
+          if [ "$rc" -ne 0 ]; then
+            echo "::error title=Lavapipe cargo test failed (exit $rc)::Checking failure summary..."
+            grep -nE "FAILED|panicked at|assertion|error:|could not compile" /tmp/lavapipe-tests.log | head -n 8 | while IFS= read -r line; do
+              echo "::error title=Lavapipe test failure::${line//%/}"
+            done
+            tail -n 25 /tmp/lavapipe-tests.log | while IFS= read -r line; do
+              [ -n "$line" ] && echo "::warning title=Lavapipe log tail::${line//%/}"
+            done | tail -n 2
+            exit "$rc"
+          fi
 
       - name: Build release Rust binaries
         run: cargo build --manifest-path native/Cargo.toml --release --workspace

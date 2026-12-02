@@ -724,7 +724,13 @@ pub(crate) fn alloc_host_imported(
         .memory_type_index(mti)
         .push_next(&mut import_host);
 
-    let memory = unsafe { node.device.allocate_memory(&alloc, None) }.ok()?;
+    let memory = match unsafe { node.device.allocate_memory(&alloc, None) } {
+        Ok(m) => m,
+        Err(_) => {
+            unsafe { node.device.destroy_buffer(buffer, None) };
+            return None;
+        }
+    };
     if unsafe { node.device.bind_buffer_memory(buffer, memory, 0) }.is_err() {
         unsafe {
             node.device.destroy_buffer(buffer, None);
