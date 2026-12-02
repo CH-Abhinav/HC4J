@@ -98,12 +98,14 @@ jobs:
       - name: Run Gradle Java tests, Javadoc, JMH compile, and nativeJar
         run: |
           chmod +x gradlew
-          ./gradlew :core:test :examples:test :core:javadoc :examples:javadoc :benchmarks:compileJmhJava :core:nativeJar --no-daemon -PskipRustBuild=true
+          ./gradlew :core:test :examples:test :core:javadoc :examples:javadoc :benchmarks:compileJmhJava :core:jar :core:nativeJar --no-daemon -PskipRustBuild=true
 
       - name: Verify strict java.base JPMS descriptor
         shell: bash
         run: |
-          JAR_FILE=$(ls core/build/libs/hc4j-*.jar | grep -vE '(-sources|-javadoc|-linux|-windows|-macos|-all)\.jar$' | head -n 1)
+          set -euo pipefail
+          JAR_FILE=$(ls core/build/libs/hc4j-*.jar | grep -vE '(-sources|-javadoc|-linux|-windows|-macos|-all)\.jar$' | head -n 1 || true)
+          test -f "$JAR_FILE"
           DESC=$(jar --describe-module --file "$JAR_FILE")
           echo "$DESC"
           echo "$DESC" | grep -q "requires java.base mandated"
