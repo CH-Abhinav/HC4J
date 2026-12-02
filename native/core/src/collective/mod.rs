@@ -74,7 +74,7 @@ pub fn create_backend(ranks: u32) -> Hc4jResult<Arc<dyn CollectiveBackend>> {
     let backend_var = std::env::var("HC4J_COLLECTIVE_BACKEND")
         .map(|v| v.to_ascii_lowercase())
         .unwrap_or_else(|_| "auto".to_string());
-    let force_tier_active = std::env::var("HC4J_COLLECTIVE_FORCE_TIER")
+    let _force_tier_active = std::env::var("HC4J_COLLECTIVE_FORCE_TIER")
         .map(|v| {
             let t = v.trim().to_ascii_lowercase();
             !t.is_empty() && t != "auto"
@@ -88,7 +88,7 @@ pub fn create_backend(ranks: u32) -> Hc4jResult<Arc<dyn CollectiveBackend>> {
                 match VulkanP2pBackend::new(ranks) {
                     Ok(backend) => return Ok(Arc::new(backend)),
                     Err(e) => {
-                        if force_tier_active {
+                        if _force_tier_active {
                             return Err(e);
                         }
                         eprintln!("[HC4J] vulkan-p2p backend unavailable ({e}); falling back to wgpu-staged");
