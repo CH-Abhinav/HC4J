@@ -96,16 +96,32 @@ jobs:
         run: cargo build --manifest-path native/Cargo.toml --release --workspace
 
       - name: Run Gradle Java tests, Javadoc, JMH compile, and nativeJar
+        shell: bash
         run: |
+          set -o pipefail
           chmod +x gradlew
-          ./gradlew :core:test :examples:test :core:javadoc :examples:javadoc :benchmarks:compileJmhJava :core:jar :core:nativeJar --no-daemon -PskipRustBuild=true
+          rc=0
+          ./gradlew :core:test :examples:test :core:javadoc :examples:javadoc :benchmarks:compileJmhJava :core:jar :core:nativeJar --no-daemon -PskipRustBuild=true 2>&1 | tee /tmp/lavapipe-gradle.log || rc=$?
+          if [ "$rc" -ne 0 ]; then
+            echo "::error title=Lavapipe Gradle failed (exit $rc)::Checking failure summary..."
+            grep -nE "FAILED|AssertionFailedError|Exception|FAILURE:|What went wrong:|Execution failed" /tmp/lavapipe-gradle.log | head -n 8 | while IFS= read -r line; do
+              echo "::error title=Lavapipe Gradle failure::${line//%/}"
+            done
+            tail -n 20 /tmp/lavapipe-gradle.log | while IFS= read -r line; do
+              [ -n "$line" ] && echo "::warning title=Lavapipe Gradle tail::${line//%/}"
+            done | tail -n 2
+            exit "$rc"
+          fi
 
       - name: Verify strict java.base JPMS descriptor
         shell: bash
         run: |
           set -euo pipefail
           JAR_FILE=$(ls core/build/libs/hc4j-*.jar | grep -vE '(-sources|-javadoc|-linux|-windows|-macos|-all)\.jar$' | head -n 1 || true)
-          test -f "$JAR_FILE"
+          if [ ! -f "$JAR_FILE" ]; then
+            echo "::error title=JPMS jar missing::Available jars: $(ls -1 core/build/libs/ 2>/dev/null | tr '\n' ' ')"
+            exit 1
+          fi
           DESC=$(jar --describe-module --file "$JAR_FILE")
           echo "$DESC"
           echo "$DESC" | grep -q "requires java.base mandated"
@@ -114,9 +130,19 @@ jobs:
           done
 
       - name: Run Python hc4py tests including isolated wheel test
+        shell: bash
         env:
           PYTHONPATH: sdks/python
-        run: python3 -m unittest discover -s sdks/python/tests -v
+        run: |
+          set -o pipefail
+          rc=0
+          python3 -m unittest discover -s sdks/python/tests -v 2>&1 | tee /tmp/lavapipe-py.log || rc=$?
+          if [ "$rc" -ne 0 ]; then
+            grep -nE "FAIL:|ERROR:|AssertionError|Exception" /tmp/lavapipe-py.log | head -n 8 | while IFS= read -r line; do
+              echo "::error title=Lavapipe Python failure::${line//%/}"
+            done
+            exit "$rc"
+          fi
 
       - name: Smoke test release hc4x CLI
         run: |
