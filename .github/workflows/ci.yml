@@ -117,16 +117,22 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          JAR_FILE=$(ls core/build/libs/hc4j-*.jar | grep -vE '(-sources|-javadoc|-linux|-windows|-macos|-all)\.jar$' | head -n 1 || true)
+          JAR_FILE=$(ls core/build/libs/hc4j-*.jar | grep -E '/hc4j-[0-9]+\.[0-9]+\.[0-9]+(-SNAPSHOT)?\.jar$' | head -n 1 || true)
           if [ ! -f "$JAR_FILE" ]; then
             echo "::error title=JPMS jar missing::Available jars: $(ls -1 core/build/libs/ 2>/dev/null | tr '\n' ' ')"
             exit 1
           fi
           DESC=$(jar --describe-module --file "$JAR_FILE")
           echo "$DESC"
-          echo "$DESC" | grep -q "requires java.base mandated"
+          if ! printf '%s\n' "$DESC" | grep -q "requires java.base mandated"; then
+            echo "::error title=JPMS descriptor mismatch::$JAR_FILE missing 'requires java.base mandated': $DESC"
+            exit 1
+          fi
           for pkg in hc4j hc4j.collective hc4j.engine hc4j.linalg hc4j.nn; do
-            echo "$DESC" | grep -q "exports $pkg"
+            if ! printf '%s\n' "$DESC" | grep -q "exports $pkg"; then
+              echo "::error title=JPMS descriptor mismatch::$JAR_FILE missing 'exports $pkg': $DESC"
+              exit 1
+            fi
           done
 
       - name: Run Python hc4py tests including isolated wheel test
