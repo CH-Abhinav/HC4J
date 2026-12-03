@@ -1,0 +1,271 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release tag / version for dry-run packaging (e.g. v0.1.0)"
+        required: true
+        default: "v0.1.0"
+
+permissions:
+  contents: write
+  id-token: write
+
+jobs:
+  build-natives:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - classifier: windows-x86_64
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+            lib_name: hc4j.dll
+            bin_name: hc4x.exe
+            archive_ext: zip
+          - classifier: linux-x86_64
+            os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            lib_name: libhc4j.so
+            bin_name: hc4x
+            archive_ext: tar.gz
+          - classifier: linux-aarch64
+            os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            lib_name: libhc4j.so
+            bin_name: hc4x
+            archive_ext: tar.gz
+          - classifier: macos-aarch64
+            os: macos-latest
+            target: aarch64-apple-darwin
+            lib_name: libhc4j.dylib
+            bin_name: hc4x
+            archive_ext: tar.gz
+          - classifier: macos-x86_64
+            os: macos-latest
+            target: x86_64-apple-darwin
+            lib_name: libhc4j.dylib
+            bin_name: hc4x
+            archive_ext: tar.gz
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve release tag & version
+        id: meta
+        shell: bash
+        run: |
+          if [[ "${{ github.ref }}" == refs/tags/v* ]]; then
+            TAG="${{ github.ref_name }}"
+          else
+            TAG="${{ inputs.version }}"
+          fi
+          VER="${TAG#v}"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${VER}" >> "$GITHUB_OUTPUT"
+
+      - name: Install Rust target toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Set up JDK 25
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "25"
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Build release hc4x-ffi and hc4x-cli
+        run: cargo build --manifest-path native/Cargo.toml --release --target ${{ matrix.target }} -p hc4x-ffi -p hc4x-cli
+
+      - name: Package CLI archive, Java classifier JAR, and Python wheel
+        shell: bash
+        run: |
+          set -euo pipefail
+          TARGET_DIR="native/target/${{ matrix.target }}/release"
+          mkdir -p out/cli out/natives/META-INF/hc4j/natives/${{ matrix.classifier }} out/jars out/wheels
+
+          # 1. CLI archive + sha256
+          mkdir -p cli-pkg
+          cp "${TARGET_DIR}/${{ matrix.bin_name }}" "cli-pkg/${{ matrix.bin_name }}"
+          cp LICENSE cli-pkg/LICENSE
+          ARCH_NAME="hc4x-${{ steps.meta.outputs.tag }}-${{ matrix.classifier }}.${{ matrix.archive_ext }}"
+          if [[ "${{ matrix.archive_ext }}" == "zip" ]]; then
+            powershell -Command "Compress-Archive -Path cli-pkg/* -DestinationPath out/cli/${ARCH_NAME} -Force"
+            SHA=$(powershell -Command "(Get-FileHash -Algorithm SHA256 out/cli/${ARCH_NAME}).Hash.ToLowerInvariant()")
+            echo "${SHA}  ${ARCH_NAME}" > "out/cli/${ARCH_NAME}.sha256"
+          else
+            tar -C cli-pkg -czf "out/cli/${ARCH_NAME}" .
+            if command -v sha256sum >/dev/null 2>&1; then
+              (cd out/cli && sha256sum "${ARCH_NAME}" > "${ARCH_NAME}.sha256")
+            else
+              (cd out/cli && shasum -a 256 "${ARCH_NAME}" > "${ARCH_NAME}.sha256")
+            fi
+          fi
+
+          # 2. Stage native shared lib + build Java classifier JAR + sha256
+          cp "${TARGET_DIR}/${{ matrix.lib_name }}" "out/natives/META-INF/hc4j/natives/${{ matrix.classifier }}/${{ matrix.lib_name }}"
+          LIB_DEST="out/natives/META-INF/hc4j/natives/${{ matrix.classifier }}/${{ matrix.lib_name }}"
+          if [[ "${{ matrix.os }}" == "windows-latest" ]]; then
+            LIB_SHA=$(powershell -Command "(Get-FileHash -Algorithm SHA256 '${LIB_DEST}').Hash.ToLowerInvariant()")
+            echo "${LIB_SHA}" > "${LIB_DEST}.sha256"
+          elif command -v sha256sum >/dev/null 2>&1; then
+            sha256sum "${LIB_DEST}" | awk '{print $1}' > "${LIB_DEST}.sha256"
+          else
+            shasum -a 256 "${LIB_DEST}" | awk '{print $1}' > "${LIB_DEST}.sha256"
+          fi
+
+          mkdir -p native/target/release
+          cp "${TARGET_DIR}/${{ matrix.lib_name }}" "native/target/release/${{ matrix.lib_name }}"
+          # For cross-compiled macos-x86_64 on arm64 runner, package classifier JAR cleanly with jar cvf
+          if [[ "${{ matrix.classifier }}" == "macos-x86_64" ]]; then
+            JAR_NAME="hc4j-${{ steps.meta.outputs.version }}-macos-x86_64.jar"
+            jar --create --file "out/jars/${JAR_NAME}" -C out/natives META-INF
+            (cd out/jars && shasum -a 256 "${JAR_NAME}" > "${JAR_NAME}.sha256")
+          else
+            chmod +x gradlew
+            ./gradlew :core:nativeJar --no-daemon -PskipRustBuild=true
+            cp core/build/libs/hc4j-*-${{ matrix.classifier }}.jar* out/jars/
+          fi
+
+          # 3. Prebuilt platform Python wheel + sha256
+          python3 scripts/build_hc4py_wheel.py \
+            --classifier "${{ matrix.classifier }}" \
+            --native-lib "${TARGET_DIR}/${{ matrix.lib_name }}" \
+            --out-dir out/wheels
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ matrix.classifier }}
+          path: out/
+
+  assemble-and-release:
+    needs: build-natives
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve release tag & version
+        id: meta
+        run: |
+          if [[ "${{ github.ref }}" == refs/tags/v* ]]; then
+            TAG="${{ github.ref_name }}"
+          else
+            TAG="${{ inputs.version }}"
+          fi
+          VER="${TAG#v}"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${VER}" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-artifacts
+          pattern: dist-*
+          merge-multiple: true
+
+      - name: Set up JDK 25
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "25"
+
+      - name: Set up Rust stable & Python 3.12
+        uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Assemble Java core/all/sources/javadoc JARs with pinned native checksums
+        run: |
+          set -euo pipefail
+          mkdir -p release-final/cli release-final/jars release-final/wheels
+          cp release-artifacts/cli/* release-final/cli/
+          cp release-artifacts/jars/* release-final/jars/
+          cp release-artifacts/wheels/* release-final/wheels/
+
+          chmod +x gradlew
+          ./gradlew :core:jar :core:bundleAllJar :core:sourcesJar :core:javadocJar --no-daemon \
+            -PskipRustBuild=true \
+            -PnativesBundleDir=release-artifacts/natives \
+            -PattachNativeJarsDir=release-final/jars
+
+          cp core/build/libs/hc4j-${{ steps.meta.outputs.version }}.jar release-final/jars/
+          cp core/build/libs/hc4j-${{ steps.meta.outputs.version }}-all.jar release-final/jars/
+          cp core/build/libs/hc4j-${{ steps.meta.outputs.version }}-sources.jar release-final/jars/
+          cp core/build/libs/hc4j-${{ steps.meta.outputs.version }}-javadoc.jar release-final/jars/
+
+          mkdir -p release-bundle
+          cp release-final/cli/* release-final/jars/* release-final/wheels/* release-bundle/
+          (cd release-bundle && sha256sum * | grep -v '\.sha256$' > SHA256SUMS.txt)
+
+      - name: Upload assembled release bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-bundle-${{ steps.meta.outputs.tag }}
+          path: release-bundle/
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          generate_release_notes: true
+          files: release-bundle/*
+
+      - name: Publish hc4py wheels to PyPI
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          TWINE_USERNAME: __token__
+          TWINE_PASSWORD: ${{ secrets.PYPI_API_TOKEN }}
+        run: |
+          if [ -z "${TWINE_PASSWORD:-}" ]; then
+            echo "PYPI_API_TOKEN secret not set; skipping PyPI upload."
+            exit 0
+          fi
+          python3 -m pip install --upgrade twine
+          python3 -m twine upload release-final/wheels/*.whl
+
+      - name: Publish Rust crates to crates.io in dependency order
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+        run: |
+          if [ -z "${CARGO_REGISTRY_TOKEN:-}" ]; then
+            echo "CARGO_REGISTRY_TOKEN secret not set; skipping crates.io publish."
+            exit 0
+          fi
+          cargo publish --manifest-path native/Cargo.toml -p hc4rs
+          sleep 30
+          cargo publish --manifest-path native/Cargo.toml -p hc4x-llm
+          sleep 30
+          cargo publish --manifest-path native/Cargo.toml -p hc4x-cli
+
+      - name: Stage & upload signed Maven Central Portal bundle
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          ORG_GRADLE_PROJECT_signingKey: ${{ secrets.ORG_GRADLE_PROJECT_signingKey }}
+          ORG_GRADLE_PROJECT_signingPassword: ${{ secrets.ORG_GRADLE_PROJECT_signingPassword }}
+          CENTRAL_TOKEN: ${{ secrets.CENTRAL_TOKEN }}
+        run: |
+          if [ -z "${ORG_GRADLE_PROJECT_signingKey:-}" ] || [ -z "${CENTRAL_TOKEN:-}" ]; then
+            echo "Signing key or CENTRAL_TOKEN secret not set; skipping Maven Central upload."
+            exit 0
+          fi
+          ./gradlew :core:publishMavenJavaPublicationToStagingBundleRepository --no-daemon \
+            -PskipRustBuild=true \
+            -PnativesBundleDir=release-artifacts/natives \
+            -PattachNativeJarsDir=release-final/jars
+          (cd core/build/staging-repo && zip -r ../../central-bundle.zip .)
+          curl -fsSL -X POST \
+            -H "Authorization: Bearer ${CENTRAL_TOKEN}" \
+            -F "bundle=@core/build/central-bundle.zip" \
+            "https://central.sonatype.com/api/v1/publisher/upload?publishingType=AUTOMATIC"

@@ -10,19 +10,36 @@
 .env.*.local
 
 # --- Rust / Cargo ---
+target/
 /target/
+native/target/
+/native/target/
 **/*.rs.bk
-Cargo.lock
 
+# Cargo.lock is committed on purpose.
+!native/Cargo.lock
 
 # --- Java / Build Systems (Maven & Gradle) ---
+build/
 /build/
+**/build/
 .gradle/
+.gradle_home/
 *.class
 *.jar
 *.war
 *.ear
 hs_err_pid*
+
+# The wrapper jar MUST be committed:
+!gradle/wrapper/gradle-wrapper.jar
+
+# --- Local Tools & Mesa Lavapipe ---
+tools/
+/tools/
+
+# --- Audit & Local Docs ---
+HC4J_AUDIT.md
 
 # --- IDEs & Editors ---
 .idea/
@@ -33,6 +50,14 @@ hs_err_pid*
 .project
 .classpath
 .settings/
+
+# --- Python / SDKs ---
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.coverage
 
 # --- Native Shared Libraries / Build Outputs ---
 *.dll
@@ -47,5 +72,3 @@ hs_err_pid*
 .Trashes
 ehthumbs.db
 Thumbs.db
-
-
