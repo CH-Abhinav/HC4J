@@ -4,7 +4,7 @@ set -eu
 
 HC4X_VERSION="${HC4X_VERSION:-latest}"
 HC4X_INSTALL_DIR="${HC4X_INSTALL_DIR:-$HOME/.local/bin}"
-HC4X_REPO="${HC4X_REPO:-CH-Abhinav/HC4J}"
+HC4X_REPO="${HC4X_REPO:-CH-Abhinav/HC4X}"
 DRY_RUN=0
 
 for arg in "$@"; do
@@ -12,7 +12,7 @@ for arg in "$@"; do
     --dry-run|--print-url) DRY_RUN=1 ;;
     -h|--help)
       echo "Usage: install.sh [--dry-run] [--print-url]"
-      echo "Env: HC4X_VERSION (default: latest), HC4X_INSTALL_DIR (default: \$HOME/.local/bin), HC4X_REPO (default: CH-Abhinav/HC4J)"
+      echo "Env: HC4X_VERSION (default: latest), HC4X_INSTALL_DIR (default: \$HOME/.local/bin), HC4X_REPO (default: CH-Abhinav/HC4X)"
       exit 0
       ;;
     *)

@@ -67,7 +67,7 @@ public final class NativeLoader {
     public static final String PROPERTY_DOWNLOAD_VERIFY = "hc4j.native.download.verify";
 
     public static final String DEFAULT_URL_TEMPLATE =
-            "https://github.com/CH-Abhinav/HC4J/releases/download/v{version}/hc4j-{version}-{classifier}.jar";
+            "https://github.com/CH-Abhinav/HC4X/releases/download/v{version}/hc4j-{version}-{classifier}.jar";
 
     public static final String PINNED_CHECKSUMS_RESOURCE = "META-INF/hc4j/natives-checksums.properties";
 

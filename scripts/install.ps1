@@ -1,7 +1,7 @@
 param(
     [string]$Version = "latest",
     [string]$InstallDir = "$env:LOCALAPPDATA\hc4x\bin",
-    [string]$Repo = "CH-Abhinav/HC4J",
+    [string]$Repo = "CH-Abhinav/HC4X",
     [switch]$DryRun
 )
 

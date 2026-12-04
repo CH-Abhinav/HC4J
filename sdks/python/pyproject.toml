@@ -30,9 +30,10 @@ classifiers = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/CH-Abhinav/HC4J"
-Repository = "https://github.com/CH-Abhinav/HC4J"
-Issues = "https://github.com/CH-Abhinav/HC4J/issues"
+Homepage = "https://github.com/CH-Abhinav/HC4X"
+Repository = "https://github.com/CH-Abhinav/HC4X"
+Issues = "https://github.com/CH-Abhinav/HC4X/issues"
+Changelog = "https://github.com/CH-Abhinav/HC4X/blob/main/CHANGELOG.md"
 
 [project.optional-dependencies]
 numpy = ["numpy>=1.24"]

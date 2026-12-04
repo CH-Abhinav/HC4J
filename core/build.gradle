@@ -259,7 +259,7 @@ publishing {
             pom {
                 name = 'hc4j'
                 description = 'Zero-CUDA heterogeneous GPU tensor, Vulkan P2P collective, and exact convex scheduling engine for Java 25 (Panama FFM)'
-                url = 'https://github.com/CH-Abhinav/HC4J'
+                url = 'https://github.com/CH-Abhinav/HC4X'
                 licenses {
                     license {
                         name = 'The Apache License, Version 2.0'
@@ -274,9 +274,9 @@ publishing {
                     }
                 }
                 scm {
-                    connection = 'scm:git:git://github.com/CH-Abhinav/HC4J.git'
-                    developerConnection = 'scm:git:ssh://github.com/CH-Abhinav/HC4J.git'
-                    url = 'https://github.com/CH-Abhinav/HC4J'
+                    connection = 'scm:git:git://github.com/CH-Abhinav/HC4X.git'
+                    developerConnection = 'scm:git:ssh://github.com/CH-Abhinav/HC4X.git'
+                    url = 'https://github.com/CH-Abhinav/HC4X'
                 }
             }
         }

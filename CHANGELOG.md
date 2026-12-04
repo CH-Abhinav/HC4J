@@ -1,123 +1,52 @@
 # Changelog
 
-All notable changes to HC4J. Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
-versioning is [semantic](https://semver.org/spec/v2.0.0.html), with the usual pre-1.0 caveat that
-the API may still change between minor versions.
+All notable changes to **hc4x** (`CH-Abhinav/HC4X`, including the `hc4rs` Rust core, `hc4x` CLI, `hc4x-llm` inference runtime, `hc4j` Java 25 SDK, and `hc4py` Python SDK) are documented in this file.
 
-## [0.1.0] — unreleased
+Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-The first release with the full engine: linear algebra, a neural-network op layer, a tiered memory
-manager and kernel fusion, all verified against CPU references on both DX12 and Vulkan.
+---
 
-### Added
+## [0.1.0] — Unreleased
 
-**Neural-network ops** (`hc4j.ops.NnOps`, fluent forms on `Tensor`)
-- 7 activations — ReLU, leaky ReLU, ELU, GELU (tanh approximation), SiLU, sigmoid, softplus — as
-  elementwise ops, so they inherit strided inputs, in-place output and the streaming fallback.
-- Row-wise softmax and log-softmax using the online max-and-sum recurrence; layer norm with Welford
-  accumulation; RMS norm; both with optional affine parameters.
-- Softmax cross entropy from logits and i32 class indices, computed without materialising the
-  softmax. An out-of-range class yields NaN for that row.
-- Bias broadcast over rows (`addRowBias`) and `linear` (GEMM + bias).
-- `relu`, `sigmoid`, `gelu`, `silu` and `softplus` are available inside fused expressions.
+First unified release of the `hc4x` heterogeneous GPU compute, Vulkan P2P collective, exact scheduling, and zero-CUDA LLM ecosystem.
 
-**Collectives** (`collective.rs`, `hc4j.collective`)
-- Ring AllReduce (sum) across every GPU on the machine: `n-1` scatter-reduce rounds and `n-1`
-  allgather rounds, so each rank moves `2(n-1)/n` of the buffer instead of `n-1` copies.
-- A bandwidth topology probe over every directed rank pair, reported as `Link` records.
-- Ranks spread across the distinct physical GPUs, best first, falling back to extra logical devices
-  on a GPU already in use (**loopback mode**) so the whole path runs on a single-GPU machine.
-- Java API: `Collective.open(ranks)`, `allocate`, `allReduceSum`, `topology`, `CollectiveBuffer`.
-- Transport is host-staged and synchronous; `Transport.PEER_TO_PEER` is defined but not produced,
-  since wgpu exposes neither external-memory export/import nor timeline semaphores. Each hop
-  blocks on `Device::poll(Wait)` where a raw-Vulkan transport would pipeline it.
+### Core Rust Engine (`hc4rs`) & 3-Tier Memory Manager
+- Added lock-free `wgpu 30.0.0` command streaming (`CommandStream`, `Recorder`, `BatchGuard`) sharing persistent compute passes (`MAX_BATCH_PASSES = 1024`, `256 KiB` uniform ring, deferred `PendingClear`, epoch tracking) across Vulkan, Direct3D 12, Metal, and Mesa Lavapipe.
+- Added adapter ranking (`DiscreteGpu > IntegratedGpu > VirtualGpu > Other > Cpu`; DX12 preferred over Vulkan on Windows, plus `HC4J_BACKEND`, `HC4J_ADAPTER`, and WDDM `for_resource_creation = Some(90)` paging guard).
+- Added 3-tier memory manager (`VRAM -> Host RAM -> auto-deleting Disk spill`) with lock-free atomic `Budget` enforcement, dual `BTreeMap` LRU eviction, `BTreeMap`/`BTreeSet` best-fit slab sub-allocator with epoch quarantine, `on_driver_oom` clamping, `2 x 32 MiB` `ReadbackRing`, and out-of-core streaming for contiguous elementwise ops, `fusion`, and 2-D `f32` `matmul`.
+- Added WGSL kernel families: `elementwise`/`math` (`f32`/`i32`/`f16` casts, 12 trig, 5 exp/log, unary, compares, `where`, 8-D strided views), `fusion` (dynamic SSA `vec4<f32>` WGSL compiler with LVN + commutative canonicalization + unused-helper pruning), `linalg` (`TILE_128`, `TILE_64`, `TILED16`, `GemvRows`/`GemvCols` with `subgroupAdd`, `f16_matmul`, 6-D broadcast `batched`), `nn` (`activations`, `row_ops`, `embedding`, `rope`, `kv_cache`, `gqa_decode_attn`), and `reduce` (2-pass full, row-wise, axis, argmax/argmin).
+- Validated portable WGSL shaders via `naga 30.0.0` at build & test time (`Capabilities::empty()`, subgroup, and packed-f16 suites) with D3D12 FXC workarounds (`zero_initialize_workgroup_memory: false`, GELU `[-10, 10]` clamp).
 
-**Reductions** (`ops/reduce.rs`)
-- sum, mean, max and min over a whole tensor or along the last axis; argmax and argmin as i32
-  indices.
-- Folded loads so `sum(x²)` and mean squared error run as one reduction with no intermediate
-  tensor.
-- A full reduction is exactly two dispatches at any input size, with at most 4 KiB of scratch.
+### Quantization (`Q4_0`, `Q8_0`, `Q4_K`, `Q6_K`), Portable `f16` & GGUF v2/v3 Reader
+- Added packed IEEE-754 `f16` support via `unpack2x16float` / `pack2x16float` inside WGSL 1.0 (works even on GPUs reporting `shader_f16=false`).
+- Added `QuantizedTensor` (`Q4_0`, `Q8_0`, `Q4_K`, `Q6_K`) with fused dequant-in-registers GEMV/GEMM (`dispatch_matmul_f32_quant`), fused quantized embedding gather (`dispatch_embedding_quant`), and full tensor dequantizer (`dispatch_dequantize_f32`).
+- Added GGUF v2/v3 reader and GGUF v3 writer (`hc4rs::io::gguf`) alongside `F32`/`F16`/`BF16` tensor conversion.
 
-**Linear algebra**
-- GEMM with five kernels chosen per shape — two register-tiled variants, a 16×16 shared-memory
-  fallback, and two GEMV mappings with an optional subgroup reduction — plus an in-VRAM transpose.
-- Out-of-core matmul: row-block streaming, then blocking over K when B does not fit either.
+### Multi-GPU Vulkan P2P Collectives & Exact Zero-Parameter Optimizer
+- Added raw Vulkan 1.2 (`ash 0.38`) collective transport with 3-tier probing: Tier 1 (`OPAQUE_FD` / `VK_EXT_external_memory_dma_buf` / `OPAQUE_WIN32`), Tier 1.5 (`VK_EXT_external_memory_host` with `2 MiB` Linux hugepages or `VirtualAlloc`), and persistent double-buffered Tier 2 host staging (`probe_latency_us` using timeline semaphores; `wgpu` fallback on macOS).
+- Added live sentinel payload corruption checks (`-1.0` pre-clear + head/tail sentinel verification) automatically rejecting silent broken P2P driver imports (verified on Kaggle 2× Tesla T4).
+- Added dual-queue continuous spin-wait Ring AllReduce (`hc4j_collective_allreduce_sum[_subset]`), hierarchical multi-island AllReduce, `gemm_bias_act` (with build-time SPIR-V `reg64`/`reg128`), `split_kv_attn`, `elem_mul`, `HC4J_TOPO_V5` disk topology cache, and `AVX2+FMA+F16C` CPU kernels (`hc4j_cpu_*`).
+- Implemented Exact Theorems 1–4 planner (`ring_tsp`, `mst_islands`, `convex_spill`, `role_planner`) supporting `O(N^2 2^N)` bottleneck-TSP, zero-parameter MST islands, 3-tier spill LP with explicit Host CPU worker (`rank = -1`), and Zero-Waste Split-KV straggler reclamation.
 
-**Memory and scheduling**
-- Three-tier memory manager (VRAM → host RAM → disk) with LRU eviction, page-in on use, streaming
-  for tensors larger than the whole VRAM budget, and self-deleting spill files.
-- Slab sub-allocation with epoch-based quarantine: 200 consecutive op outputs cost 0 driver
-  allocations.
-- `GpuBatch` records many ops into one command buffer and one submission.
-- Kernel fusion: `a.lazy().sin().add(b).mul(c).eval()` compiles to one kernel, moving 4N bytes
-  instead of 8N.
+### Native Rust LLM Engine (`hc4x-llm`) & Standalone `hc4x` CLI
+- Added standalone `hc4x-llm` crate depending solely on `hc4rs`: supports `Llama`, `Qwen2`, `Qwen3`, `Mistral`, and `Gemma` (2/3/4), GGUF + HF Safetensors loaders, BPE/SentencePiece tokenizers, online GQA decode attention, sampler, and chat templates (`ChatMl`, `Llama3`, `Gemma`, `Mistral`, `Raw`).
+- Added `hc4x` CLI binary (`hc4x-cli`) with `info`, `run` (one-shot & interactive REPL + `hf://` OS `curl` downloader), `serve` (OpenAI-compatible `GET /health`, `GET /v1/models`, `POST /v1/chat/completions` JSON + SSE), and `bench` (`--quick`, `--json`, `--include-cpu`, `--model`).
 
-**API and tooling**
-- Scalar arithmetic on `Tensor` (`add`/`sub`/`mul`/`div` with a float), each one fused kernel.
-- `rsub`, `rdiv` and `rpow` on `FusedExpr` for a scalar on the left.
-- `Tensor.residency()` and `Tensor.evict()`; host↔device byte counters in `EngineStats`.
-- JMH benchmarks for elementwise ops, matmul and the NN layer.
-- `README`, `docs/ARCHITECTURE.md`, `docs/API.md` and `docs/PERFORMANCE.md`.
+### Java 25 Flagship SDK (`hc4j`) & Examples / Benchmarks
+- Delivered strict JPMS (`requires java.base`) Java 25 SDK over Panama Foreign Function & Memory API (`112/116` C symbols bound) with 5-stage SHA-256-verified `NativeLoader`, atomic ref-counted `VramHandle`, `GpuScope`, `GpuBatch`, `Tensor` (rank-8 views, slices, broadcasting), `QuantizedTensor`, `FusedExpr`, `DistributedExecutor`, `DistributedMlpSession`, and `SplitKvSession`.
+- Added `:examples` (`LlamaRunner` + mmap `SafetensorsReader`) and `:benchmarks` (21 JMH microbenchmarks across 25 parameterized cases).
 
-### Fixed
+### Thin Python SDK (`hc4py`) & C99 ABI (`hc4x.h`, 116 Symbols)
+- Stabilized panic-guarded `native/ffi` (`hc4x-ffi`) & `native/include/hc4x.h` exposing `116` C functions and `13` `#[repr(C)]` structs (`MemStats`, `EngineStats`, `AdapterInfoC`, `LinkInfo`, `DeviceProfileC`, `IslandHeaderC`, `HostCpuProfileC`, `WorkloadSpecC`, `ShardAllocationC`, `WorkloadPlanHeaderC`, `SplitKvSpecC`, `SplitKvAssignmentC`, `RolePlanHeaderC`).
+- Added zero-required-dependency Python 3.10+ `ctypes` SDK (`hc4py`) binding all `116` symbols and `13` structs with optional zero-copy NumPy bridge and custom PEP 427 wheel builder (`scripts/build_hc4py_wheel.py`).
 
-- **A collective ring could recruit a software rasterizer.** Windows enumerates WARP
-  ("Microsoft Basic Render Driver") beside the real GPU, and placing a rank there measured
-  0.01 GB/s on that hop and made a 1 Mi-element AllReduce take 864 ms instead of 104 ms. Software
-  adapters are now used only when the machine has nothing else.
-- **One physical GPU enumerated under two backends looked like two devices.** A 2-rank ring on a
-  single-GPU machine split itself across DX12 and Vulkan; adapters are now deduplicated by
-  `(vendor, device, name)`, keeping the better-ranked backend.
-- **Phantom submission epochs.** Cancelling a queued zero-fill left the stream's `pending` flag set
-  with nothing to submit, so `retire_epoch()` could name an epoch no submission would ever claim and
-  a slab region quarantined against it could never be reclaimed. It surfaced far from the cause, as
-  `configure` failing with "epoch N was never submitted" while lowering a budget.
-- **GELU returned NaN for large inputs.** The tanh argument reaches ~24000 at x = 88, and a driver
-  evaluating `tanh` as `(e^2a−1)/(e^2a+1)` gets `inf/inf`. The cubic argument is now clamped to ±10.
-- **Shader compilation under D3D12's FXC** took up to 190 s for the 128×128 GEMM, caused by WGSL
-  workgroup-memory zero-initialisation scaling with the declared workgroup storage. Disabled, with
-  explicit zeroing where a kernel needs it: 190 s → 5.5 s, and 2048³ throughput rose with it.
-- **Command batching was 2.7× slower than not batching**, because each dispatch began its own
-  compute pass (~2.4 ms per pass in `encoder.finish()`). One persistent pass per batch made 100
-  small ops ~20× faster instead.
-- **Dispatches past 67.1M elements were silently invalid** against the 65535-workgroup per-dimension
-  limit. Grids now fold into 2-D and kernels rebuild their linear index from `num_workgroups`.
-- **Adapter selection could return Vulkan on Windows** when falling back to a power preference. The
-  preference now picks the GPU and the backend is re-ranked, so DX12 wins by default.
-- **First matmul paid the pipeline compile** (569.5 ms). A background warm-up thread compiles the
-  matmul pipelines at engine init: 569.5 → 22.4 ms.
-- **Upload chunking cost 35%** on 40 MiB tensors; tensors below 256 MiB now upload in one call.
-- `cos` could run `sin`'s pipeline — the cache was keyed on the entry point, which is `main` for
-  every unary kernel.
-- `meta` and `target` are WGSL reserved words, and WGSL has no shadowing; naga validation tests now
-  cover every generated shader.
-- `Tensor.fromArray` read out of bounds when the array length did not match the shape product.
+### Cross-OS CI/CD & Prebuilt Distribution Packaging
+- Configured `.github/workflows/ci.yml` (3-OS MSRV 1.88 + `-D warnings` Clippy, full Linux Lavapipe end-to-end GPU test stack, Windows/macOS cross-OS builds, strict JPMS checks, installer dry-runs) and `.github/workflows/release.yml` (5-platform release artifacts, PyPI, `crates.io`, and Maven Central Portal automation).
+- Rebranded repository URLs and release metadata to `CH-Abhinav/HC4X` while keeping binary/package/module identifiers (`hc4j`, `hc4rs`, `hc4py`, `hc4x`) 100% backwards-compatible.
+- Verified baseline: `211` Rust tests + `209` Java tests + `16` Python tests with `0` warnings.
 
-### Release engineering
-
-- `gradle/wrapper/gradle-wrapper.jar` is no longer excluded by `.gitignore`. Without it a fresh
-  clone could not run `./gradlew` at all.
-- Rust package renamed from `rust` to `hc4j`, with description, license and repository metadata and
-  an MSRV of 1.88 (let-chains in edition 2024).
-- Gradle and Cargo versions aligned at 0.1.0.
-- Javadoc is a build gate (`-Xdoclint:all,-missing`): broken `{@link}`s, malformed tags and bad HTML
-  now fail the build.
-
-### Known limitations
-
-- Forward pass only: no autograd and no optimizer. The ops compute activations, normalisations and
-  losses, not their gradients.
-- f32 throughout, plus i32 arithmetic. `SHADER_F16` is probed and reported but unused.
-- No general broadcasting; the one exception is a bias over rows.
-- Matmul is 2-D (with NumPy's 1-D conventions). No batched GEMM.
-- Row-wise ops need a contiguous operand within one storage binding and have no host-streaming
-  fallback.
-- Collectives are host-staged and synchronous, with no true peer-to-peer path and no zero-copy
-  bridge between a collective buffer and a `Tensor`.
-- Outside `hc4j.collective` the engine is single-device.
+---
 
 ## [0.0.1] — 2026-08-02
 
-Initial proof of concept: the trigonometric suite over the Java Panama FFM bindings, with a wgpu
-compute backend.
+- Initial proof-of-concept: WGSL trigonometric kernels bound into Java Panama FFM over `wgpu`.
