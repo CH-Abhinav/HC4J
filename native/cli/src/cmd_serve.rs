@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use hc4rs::{Engine, HostCpuProfile};
+use hc4rs::{DType, Engine, HostCpuProfile};
 use hc4x_llm::{
     ChatMessage, ChatRole, ChatTemplate, GenerationConfig, JsonValue, LlmRunner, Model, SamplerConfig, Tokenizer,
     escape_json_str,
@@ -45,8 +45,13 @@ impl ServerState {
             .map_err(|e| format!("failed to load model {}: {e:?}", resolved_path.display()))?;
         let arch = model.config.arch;
         let stop_ids = model.config.eos_token_ids.clone();
+        let eff_kv = if !model.config.head_dim.is_multiple_of(2) && args.kv_dtype == DType::F16 {
+            DType::F32
+        } else {
+            args.kv_dtype
+        };
         let (runner, tokenizer, detected_template) = model
-            .into_runner(args.max_seq_len)
+            .into_runner_with_kv_dtype(args.max_seq_len, eff_kv)
             .map_err(|e| format!("failed to initialize LlmRunner: {e:?}"))?;
 
         let template = select_chat_template(arch, detected_template, args.chat_template);

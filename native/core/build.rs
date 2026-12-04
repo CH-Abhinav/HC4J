@@ -3,13 +3,18 @@ use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-fn compile_wgsl_str_to_spv(label: &str, wgsl_source: &str, out_path: &Path) {
+fn compile_wgsl_str_to_spv_caps(
+    label: &str,
+    wgsl_source: &str,
+    out_path: &Path,
+    caps: naga::valid::Capabilities,
+) {
     let module = naga::front::wgsl::parse_str(wgsl_source)
         .unwrap_or_else(|e| panic!("Failed to parse {label}: {e}"));
 
     let mut validator = naga::valid::Validator::new(
         naga::valid::ValidationFlags::all(),
-        naga::valid::Capabilities::all(),
+        caps,
     );
     let module_info = validator
         .validate(&module)
@@ -28,11 +33,27 @@ fn compile_wgsl_str_to_spv(label: &str, wgsl_source: &str, out_path: &Path) {
         .unwrap_or_else(|e| panic!("Failed to write {}: {e}", out_path.display()));
 }
 
+fn compile_wgsl_str_to_spv(label: &str, wgsl_source: &str, out_path: &Path) {
+    compile_wgsl_str_to_spv_caps(label, wgsl_source, out_path, naga::valid::Capabilities::all());
+}
+
 fn compile_wgsl_to_spv(src_path: &str, out_path: &Path) {
     println!("cargo:rerun-if-changed={src_path}");
     let wgsl_source = fs::read_to_string(src_path)
         .unwrap_or_else(|e| panic!("Failed to read {src_path}: {e}"));
     compile_wgsl_str_to_spv(src_path, &wgsl_source, out_path);
+}
+
+fn compile_portable_wgsl_to_spv(src_path: &str, out_path: &Path) {
+    println!("cargo:rerun-if-changed={src_path}");
+    let wgsl_source = fs::read_to_string(src_path)
+        .unwrap_or_else(|e| panic!("Failed to read {src_path}: {e}"));
+    compile_wgsl_str_to_spv_caps(
+        src_path,
+        &wgsl_source,
+        out_path,
+        naga::valid::Capabilities::empty(),
+    );
 }
 
 fn generate_register_gemm_bias_act_wgsl(bm: u32, bn: u32, bk: u32, tm: u32, tn: u32) -> String {
@@ -180,6 +201,9 @@ fn main() {
         &generate_register_gemm_bias_act_wgsl(128, 128, 16, 8, 8),
         &out_dir.join("collective_gemm_bias_act_reg128.spv"),
     );
-    compile_wgsl_to_spv("src/collective/vulkan/split_kv_attn.wgsl", &out_dir.join("collective_split_kv_attn.spv"));
+    compile_portable_wgsl_to_spv("src/collective/vulkan/split_kv_attn.wgsl", &out_dir.join("collective_split_kv_attn.spv"));
     compile_wgsl_to_spv("src/collective/vulkan/elem_mul.wgsl", &out_dir.join("collective_elem_mul.spv"));
+    compile_portable_wgsl_to_spv("src/collective/vulkan/kv_append.wgsl", &out_dir.join("collective_kv_append.spv"));
+    compile_portable_wgsl_to_spv("src/collective/vulkan/gated_act_mul.wgsl", &out_dir.join("collective_gated_act_mul.spv"));
+    compile_portable_wgsl_to_spv("src/collective/vulkan/linear_trans_b.wgsl", &out_dir.join("collective_linear_trans_b.spv"));
 }

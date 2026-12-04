@@ -7,6 +7,7 @@
 //! - 4-byte GPU greedy argmax (`Nn::argmax_rows`), VRAM KV caches, `Engine::open_batch()`,
 //!   and Live Prefill -> Decode Auto-Morphing + Split-KV Reclamation via `Optimizer::plan_roles`.
 
+use std::sync::Arc;
 use std::time::Instant;
 
 use hc4rs::{
@@ -15,6 +16,7 @@ use hc4rs::{
 };
 
 use crate::config::ModelConfig;
+use crate::distributed::{DistributedRuntime, DistributedTpMlp, PersistentSplitKv};
 use crate::sampler::{Sampler, SamplerConfig};
 use crate::tokenizer::{StreamDecoder, Tokenizer};
 use crate::weights::ModelWeights;
@@ -59,28 +61,65 @@ pub struct GenerationStats {
     pub finish_reason: String,
     pub live_vram_bytes: u64,
     pub morph_trace: Vec<String>,
+    pub tp_mlp_ranks: Vec<u32>,
+    pub tp_allreduce_count: u64,
+    pub split_kv_workers: usize,
+    pub split_kv_uploaded_bytes: u64,
+    pub kv_dtype: DType,
 }
 
-/// 100% GPU stateful Transformer runner with VRAM-resident KV caches.
+/// 100% GPU stateful Transformer runner with VRAM-resident KV caches (`F16` by default when `head_dim % 2 == 0`).
 pub struct LlmRunner {
     engine: Engine,
     config: ModelConfig,
     weights: ModelWeights,
     k_caches: Vec<Tensor>,
     v_caches: Vec<Tensor>,
+    kv_dtype: DType,
     max_seq_len: usize,
     cur_pos: usize,
+    distributed: Option<DistributedRuntime>,
 }
 
 impl LlmRunner {
+    /// Creates an [`LlmRunner`] defaulting to portable packed `DType::F16` KV cache
+    /// whenever `config.head_dim` is even (50% VRAM savings), or `DType::F32` otherwise.
     pub fn new(config: ModelConfig, weights: ModelWeights, max_seq_len: usize) -> Hc4jResult<Self> {
+        let default_kv = if config.head_dim.is_multiple_of(2) {
+            DType::F16
+        } else {
+            DType::F32
+        };
+        Self::new_with_kv_dtype(config, weights, max_seq_len, default_kv)
+    }
+
+    /// Creates an [`LlmRunner`] with an explicit KV cache dtype (`DType::F16` or `DType::F32`).
+    pub fn new_with_kv_dtype(
+        config: ModelConfig,
+        weights: ModelWeights,
+        max_seq_len: usize,
+        kv_dtype: DType,
+    ) -> Hc4jResult<Self> {
         let engine = Engine::init()?;
+        match kv_dtype {
+            DType::F16 => {
+                if !config.head_dim.is_multiple_of(2) {
+                    return Err(Hc4jError::InvalidParam(
+                        "F16 KV cache requires even head_dim",
+                    ));
+                }
+            }
+            DType::F32 => {}
+            DType::I32 => {
+                return Err(Hc4jError::InvalidParam("KV cache dtype must be F16 or F32"));
+            }
+        }
         let cap = max_seq_len.max(1).min(config.max_position_embeddings.max(1));
         let mut k_caches = Vec::with_capacity(config.num_hidden_layers);
         let mut v_caches = Vec::with_capacity(config.num_hidden_layers);
         for _ in 0..config.num_hidden_layers {
-            k_caches.push(Tensor::zeros(&[config.num_key_value_heads, cap, config.head_dim], DType::F32)?);
-            v_caches.push(Tensor::zeros(&[config.num_key_value_heads, cap, config.head_dim], DType::F32)?);
+            k_caches.push(Tensor::zeros(&[config.num_key_value_heads, cap, config.head_dim], kv_dtype)?);
+            v_caches.push(Tensor::zeros(&[config.num_key_value_heads, cap, config.head_dim], kv_dtype)?);
         }
         Ok(Self {
             engine,
@@ -88,8 +127,10 @@ impl LlmRunner {
             weights,
             k_caches,
             v_caches,
+            kv_dtype,
             max_seq_len: cap,
             cur_pos: 0,
+            distributed: None,
         })
     }
 
@@ -105,6 +146,20 @@ impl LlmRunner {
         &self.weights
     }
 
+    pub fn kv_dtype(&self) -> DType {
+        self.kv_dtype
+    }
+
+    /// Total bytes reserved by the pre-allocated KV caches (`K` + `V`) across all layers.
+    pub fn kv_cache_bytes(&self) -> u64 {
+        (self.config.num_hidden_layers as u64)
+            * 2
+            * (self.config.num_key_value_heads as u64)
+            * (self.max_seq_len as u64)
+            * (self.config.head_dim as u64)
+            * (self.kv_dtype.byte_size() as u64)
+    }
+
     pub fn max_seq_len(&self) -> usize {
         self.max_seq_len
     }
@@ -113,14 +168,56 @@ impl LlmRunner {
         self.cur_pos
     }
 
-    /// Resets sequence position (`cur_pos = 0`) without reallocating VRAM KV caches.
+    /// Attaches a persistent multi-GPU distributed runtime (Tensor-Parallel MLP + Zero-Reupload Split-KV)
+    /// derived from `role_plan`.
+    pub fn attach_distributed(&mut self, collective: Arc<Collective>, role_plan: &RolePlan) -> Hc4jResult<()> {
+        let tp_mlp = DistributedTpMlp::from_role_plan(
+            Arc::clone(&collective),
+            &self.config,
+            &mut self.weights,
+            role_plan,
+        )?;
+        let split_kv = PersistentSplitKv::from_role_plan(
+            Arc::clone(&collective),
+            &self.config,
+            role_plan,
+            self.max_seq_len,
+        )?;
+        self.distributed = Some(DistributedRuntime {
+            collective,
+            split_kv,
+            tp_mlp,
+        });
+        Ok(())
+    }
+
+    /// Returns `(tp_mlp_ranks, tp_allreduce_count, split_kv_workers, split_kv_uploaded_bytes)`.
+    pub fn distributed_stats(&self) -> (Vec<u32>, u64, usize, u64) {
+        let Some(ref dist) = self.distributed else {
+            return (Vec::new(), 0, 0, 0);
+        };
+        let (tp_ranks, tp_count) = match dist.tp_mlp {
+            Some(ref tp) => (tp.active_ranks().to_vec(), tp.allreduce_count),
+            None => (Vec::new(), 0),
+        };
+        let (skv_workers, skv_uploaded) = match dist.split_kv {
+            Some(ref skv) => (skv.worker_count(), skv.uploaded_bytes),
+            None => (0, 0),
+        };
+        (tp_ranks, tp_count, skv_workers, skv_uploaded)
+    }
+
+    /// Resets sequence position (`cur_pos = 0`) without reallocating VRAM or distributed shards.
     pub fn reset(&mut self) {
         self.cur_pos = 0;
+        if let Some(ref mut dist) = self.distributed {
+            dist.reset_kv();
+        }
     }
 
     /// Resets KV-cache cursor cleanly for a new conversation or request.
     pub fn reset_kv_cache(&mut self) {
-        self.cur_pos = 0;
+        self.reset();
     }
 
     /// Runs a single token at `pos` (`decode`) returning logits `[1, vocab_size]` on GPU.
@@ -197,8 +294,9 @@ impl LlmRunner {
             None
         };
 
-        // Batch ALL GPU compute dispatches (both Prefill and single-token Decode) into one stream window.
-        let _batch_guard = if collective_ctx.is_none() {
+        let distributed_active = self.distributed.is_some();
+        // Batch GPU compute dispatches when running single-GPU or inside per-layer QKV scopes.
+        let _batch_guard = if !distributed_active && collective_ctx.is_none() {
             Some(self.engine.open_batch()?)
         } else {
             None
@@ -214,67 +312,150 @@ impl LlmRunner {
         let gqa_ratio = self.config.gqa_ratio();
 
         for layer_idx in 0..self.config.num_hidden_layers {
-            let lw = &self.weights.layers[layer_idx];
             let residual = x;
+            let lw = &self.weights.layers[layer_idx];
+            let (q_rope, k_rope, v_3d) = {
+                let _layer_batch = if distributed_active && collective_ctx.is_none() {
+                    Some(self.engine.open_batch()?)
+                } else {
+                    None
+                };
 
-            // 1. Pre-attention RMSNorm
-            let h = Nn::rms_norm(&residual, Some(&lw.attn_norm), self.config.rms_norm_eps)?;
+                // 1. Pre-attention RMSNorm
+                let h = Nn::rms_norm(&residual, Some(&lw.attn_norm), self.config.rms_norm_eps)?;
 
-            // 2. Q / K / V linear projections (quantized / F16 / F32 transparently)
-            let q_proj = lw.q_proj.linear_transposed(&h, lw.q_bias.as_ref())?; // [S, q_dim]
-            let k_proj = lw.k_proj.linear_transposed(&h, lw.k_bias.as_ref())?; // [S, kv_dim]
-            let v_proj = lw.v_proj.linear_transposed(&h, lw.v_bias.as_ref())?; // [S, kv_dim]
+                // 2. Q / K / V linear projections (quantized / F16 / F32 transparently)
+                let q_proj = lw.q_proj.linear_transposed(&h, lw.q_bias.as_ref())?; // [S, q_dim]
+                let k_proj = lw.k_proj.linear_transposed(&h, lw.k_bias.as_ref())?; // [S, kv_dim]
+                let v_proj = lw.v_proj.linear_transposed(&h, lw.v_bias.as_ref())?; // [S, kv_dim]
 
-            let mut q_3d = q_proj.reshape(&[seq_len, self.config.num_attention_heads, self.config.head_dim])?;
-            let mut k_3d = k_proj.reshape(&[seq_len, self.config.num_key_value_heads, self.config.head_dim])?;
-            let v_3d = v_proj.reshape(&[seq_len, self.config.num_key_value_heads, self.config.head_dim])?;
+                let mut q_3d = q_proj.reshape(&[seq_len, self.config.num_attention_heads, self.config.head_dim])?;
+                let mut k_3d = k_proj.reshape(&[seq_len, self.config.num_key_value_heads, self.config.head_dim])?;
+                let v_3d = v_proj.reshape(&[seq_len, self.config.num_key_value_heads, self.config.head_dim])?;
 
-            // Optional per-head QK-RMSNorm (Qwen3 / Gemma 3 & 4) BEFORE RoPE!
-            if let Some(q_norm) = &lw.q_norm {
-                q_3d = Nn::rms_norm(&q_3d, Some(q_norm), self.config.rms_norm_eps)?;
+                // Optional per-head QK-RMSNorm (Qwen3 / Gemma 3 & 4) BEFORE RoPE!
+                if let Some(q_norm) = &lw.q_norm {
+                    q_3d = Nn::rms_norm(&q_3d, Some(q_norm), self.config.rms_norm_eps)?;
+                }
+                if let Some(k_norm) = &lw.k_norm {
+                    k_3d = Nn::rms_norm(&k_3d, Some(k_norm), self.config.rms_norm_eps)?;
+                }
+
+                // 3. Rotary Position Embeddings (interleaved for GGUF Llama/Mistral, NeoX otherwise)
+                let theta = self.config.layer_rope_theta(layer_idx);
+                let q_rope = Nn::rope_with_mode(&q_3d, pos as u32, theta, self.config.rope_interleaved)?;
+                let k_rope = Nn::rope_with_mode(&k_3d, pos as u32, theta, self.config.rope_interleaved)?;
+
+                // 4. Append K & V into VRAM caches [num_kv_heads, max_seq_len, head_dim]
+                match self.kv_dtype {
+                    DType::F16 => {
+                        Nn::kv_cache_append_f16(&self.k_caches[layer_idx], &k_rope, pos as u32)?;
+                        Nn::kv_cache_append_f16(&self.v_caches[layer_idx], &v_3d, pos as u32)?;
+                    }
+                    DType::F32 => {
+                        Nn::kv_cache_append(&self.k_caches[layer_idx], &k_rope, pos as u32)?;
+                        Nn::kv_cache_append(&self.v_caches[layer_idx], &v_3d, pos as u32)?;
+                    }
+                    DType::I32 => unreachable!(),
+                }
+                (q_rope, k_rope, v_3d)
+            };
+
+            // Incremental $O(\text{seq\_len})$ append into persistent Split-KV worker shards when active.
+            let skv_synced = self
+                .distributed
+                .as_ref()
+                .and_then(|d| d.split_kv.as_ref())
+                .map(|skv| skv.layer_synced_tokens(layer_idx));
+            let bootstrap_missing = if let Some(synced) = skv_synced
+                && synced < pos
+            {
+                let missing = pos - synced;
+                let (k_all, v_all) = self.read_kv_cache_range_f32(layer_idx, synced, missing)?;
+                let k_seq = pack_head_seq_to_seq_head(
+                    &k_all,
+                    self.config.num_key_value_heads,
+                    missing,
+                    self.config.head_dim,
+                );
+                let v_seq = pack_head_seq_to_seq_head(
+                    &v_all,
+                    self.config.num_key_value_heads,
+                    missing,
+                    self.config.head_dim,
+                );
+                Some((synced, missing, k_seq, v_seq))
+            } else {
+                None
+            };
+            if let Some(ref mut dist) = self.distributed
+                && let Some(ref mut skv) = dist.split_kv
+            {
+                if let Some((synced, missing, k_seq, v_seq)) = bootstrap_missing {
+                    skv.append_new_tokens(layer_idx, synced, missing, &k_seq, &v_seq)?;
+                }
+                let k_new = k_rope.contiguous()?.to_f32_vec()?;
+                let v_new = v_3d.contiguous()?.to_f32_vec()?;
+                skv.append_new_tokens(layer_idx, pos, seq_len, &k_new, &v_new)?;
             }
-            if let Some(k_norm) = &lw.k_norm {
-                k_3d = Nn::rms_norm(&k_3d, Some(k_norm), self.config.rms_norm_eps)?;
-            }
-
-            // 3. Rotary Position Embeddings (interleaved for GGUF Llama/Mistral, NeoX otherwise)
-            let theta = self.config.layer_rope_theta(layer_idx);
-            let q_rope = Nn::rope_with_mode(&q_3d, pos as u32, theta, self.config.rope_interleaved)?;
-            let k_rope = Nn::rope_with_mode(&k_3d, pos as u32, theta, self.config.rope_interleaved)?;
-
-            // 4. Append K & V into VRAM caches [num_kv_heads, max_seq_len, head_dim]
-            Nn::kv_cache_append(&self.k_caches[layer_idx], &k_rope, pos as u32)?;
-            Nn::kv_cache_append(&self.v_caches[layer_idx], &v_3d, pos as u32)?;
 
             // 5. Attention
             let is_sliding = self.config.is_sliding_layer(layer_idx);
             let sliding_blocks_fused = is_sliding && sliding_win > 0 && total_len > sliding_win;
-            let attn_flat = if let Some((coll, plan)) = collective_ctx
+            let attn_flat = if let Some(ref dist) = self.distributed
+                && let Some(ref skv) = dist.split_kv
+                && seq_len == 1
+                && self.config.attn_logit_softcap.is_none()
+                && !sliding_blocks_fused
+            {
+                let q_host = q_rope.contiguous()?.to_f32_vec()?;
+                let merged = skv.decode_attention(layer_idx, &q_host, total_len, attn_scale)?;
+                Tensor::from_f32(&merged, &[1, q_dim])?
+            } else if let Some((coll, plan)) = collective_ctx
                 && seq_len == 1
                 && self.config.attn_logit_softcap.is_none()
                 && !sliding_blocks_fused
             {
                 self.run_split_kv_decode(coll, plan, layer_idx, &q_rope, total_len, attn_scale)?
             } else if seq_len == 1 && self.config.attn_logit_softcap.is_none() && !sliding_blocks_fused {
-                Nn::fused_gqa_decode_attn(
-                    &q_rope,
-                    &self.k_caches[layer_idx],
-                    &self.v_caches[layer_idx],
-                    total_len as u32,
-                    attn_scale,
-                )?
+                match self.kv_dtype {
+                    DType::F16 => Nn::fused_gqa_decode_attn_f16_kv(
+                        &q_rope,
+                        &self.k_caches[layer_idx],
+                        &self.v_caches[layer_idx],
+                        total_len as u32,
+                        attn_scale,
+                    )?,
+                    DType::F32 => Nn::fused_gqa_decode_attn(
+                        &q_rope,
+                        &self.k_caches[layer_idx],
+                        &self.v_caches[layer_idx],
+                        total_len as u32,
+                        attn_scale,
+                    )?,
+                    DType::I32 => unreachable!(),
+                }
             } else {
                 // General GPU batched path (Prefill S>1, attention softcap, or active sliding window)
-                let k_slice = self.k_caches[layer_idx].slice_ranges(&[
-                    (0, self.config.num_key_value_heads),
-                    (0, total_len),
-                    (0, self.config.head_dim),
-                ])?;
-                let v_slice = self.v_caches[layer_idx].slice_ranges(&[
-                    (0, self.config.num_key_value_heads),
-                    (0, total_len),
-                    (0, self.config.head_dim),
-                ])?;
+                let (k_slice, v_slice) = match self.kv_dtype {
+                    DType::F16 => (
+                        Nn::kv_cache_unpack_f16(&self.k_caches[layer_idx], 0, total_len as u32)?,
+                        Nn::kv_cache_unpack_f16(&self.v_caches[layer_idx], 0, total_len as u32)?,
+                    ),
+                    DType::F32 => (
+                        self.k_caches[layer_idx].slice_ranges(&[
+                            (0, self.config.num_key_value_heads),
+                            (0, total_len),
+                            (0, self.config.head_dim),
+                        ])?,
+                        self.v_caches[layer_idx].slice_ranges(&[
+                            (0, self.config.num_key_value_heads),
+                            (0, total_len),
+                            (0, self.config.head_dim),
+                        ])?,
+                    ),
+                    DType::I32 => unreachable!(),
+                };
 
                 let (k_heads, v_heads) = if gqa_ratio == 1 {
                     (k_slice, v_slice)
@@ -328,23 +509,30 @@ impl LlmRunner {
                     .reshape(&[seq_len, q_dim])?
             };
 
+            let lw = &self.weights.layers[layer_idx];
             let mut attn_proj = lw.o_proj.linear_transposed(&attn_flat, lw.o_bias.as_ref())?;
             if let Some(post_attn_norm) = &lw.post_attn_norm {
                 attn_proj = Nn::rms_norm(&attn_proj, Some(post_attn_norm), self.config.rms_norm_eps)?;
             }
             let h_mid = residual.add(&attn_proj)?;
 
-            // 6. Pre-FFN RMSNorm + SwiGLU / GeGLU + Optional Post-FFN RMSNorm
+            // 6. Pre-FFN RMSNorm + SwiGLU / GeGLU (Tensor-Parallel across active ranks or single-GPU) + Post-FFN RMSNorm
             let ffn_in = Nn::rms_norm(&h_mid, Some(&lw.ffn_norm), self.config.rms_norm_eps)?;
-            let gate = lw.gate_proj.linear_transposed(&ffn_in, None)?;
-            let up = lw.up_proj.linear_transposed(&ffn_in, None)?;
-            let act_gate = if self.config.use_geglu {
-                Nn::gelu(&gate)?
+            let mut ffn_out = if let Some(ref mut dist) = self.distributed
+                && let Some(ref mut tp) = dist.tp_mlp
+            {
+                tp.forward_layer(layer_idx, &ffn_in, seq_len)?
             } else {
-                Nn::silu(&gate)?
+                let gate = lw.gate_proj.linear_transposed(&ffn_in, None)?;
+                let up = lw.up_proj.linear_transposed(&ffn_in, None)?;
+                let act_gate = if self.config.use_geglu {
+                    Nn::gelu(&gate)?
+                } else {
+                    Nn::silu(&gate)?
+                };
+                let ffn_hidden = act_gate.mul(&up)?;
+                lw.down_proj.linear_transposed(&ffn_hidden, None)?
             };
-            let ffn_hidden = act_gate.mul(&up)?;
-            let mut ffn_out = lw.down_proj.linear_transposed(&ffn_hidden, None)?;
             if let Some(post_ffn_norm) = &lw.post_ffn_norm {
                 ffn_out = Nn::rms_norm(&ffn_out, Some(post_ffn_norm), self.config.rms_norm_eps)?;
             }
@@ -370,6 +558,33 @@ impl LlmRunner {
         Ok(logits)
     }
 
+    fn read_kv_cache_range_f32(&self, layer_idx: usize, start_pos: usize, len: usize) -> Hc4jResult<(Vec<f32>, Vec<f32>)> {
+        let (k_t, v_t) = match self.kv_dtype {
+            DType::F16 => (
+                Nn::kv_cache_unpack_f16(&self.k_caches[layer_idx], start_pos as u32, len as u32)?,
+                Nn::kv_cache_unpack_f16(&self.v_caches[layer_idx], start_pos as u32, len as u32)?,
+            ),
+            DType::F32 => (
+                self.k_caches[layer_idx]
+                    .slice_ranges(&[
+                        (0, self.config.num_key_value_heads),
+                        (start_pos, start_pos + len),
+                        (0, self.config.head_dim),
+                    ])?
+                    .contiguous()?,
+                self.v_caches[layer_idx]
+                    .slice_ranges(&[
+                        (0, self.config.num_key_value_heads),
+                        (start_pos, start_pos + len),
+                        (0, self.config.head_dim),
+                    ])?
+                    .contiguous()?,
+            ),
+            DType::I32 => unreachable!(),
+        };
+        Ok((k_t.to_f32_vec()?, v_t.to_f32_vec()?))
+    }
+
     fn run_split_kv_decode(
         &self,
         collective: &Collective,
@@ -380,22 +595,7 @@ impl LlmRunner {
         scale: f32,
     ) -> Hc4jResult<Tensor> {
         let q_host = q_rope.contiguous()?.to_f32_vec()?;
-        let k_all = self.k_caches[layer_idx]
-            .slice_ranges(&[
-                (0, self.config.num_key_value_heads),
-                (0, total_len),
-                (0, self.config.head_dim),
-            ])?
-            .contiguous()?
-            .to_f32_vec()?;
-        let v_all = self.v_caches[layer_idx]
-            .slice_ranges(&[
-                (0, self.config.num_key_value_heads),
-                (0, total_len),
-                (0, self.config.head_dim),
-            ])?
-            .contiguous()?
-            .to_f32_vec()?;
+        let (k_all, v_all) = self.read_kv_cache_range_f32(layer_idx, 0, total_len)?;
 
         let mut part_os: Vec<Vec<f32>> = Vec::new();
         let mut part_stats: Vec<Vec<f32>> = Vec::new();
@@ -550,8 +750,11 @@ impl LlmRunner {
         tp_spec.host_cpu = host_cpu;
 
         let kv_tokens = (kv_len.max(1)) as u64;
-        let kv_bytes_per_token =
-            (2 * self.config.num_hidden_layers * self.config.num_key_value_heads * self.config.head_dim * 4) as u64;
+        let kv_bytes_per_token = (2
+            * self.config.num_hidden_layers
+            * self.config.num_key_value_heads
+            * self.config.head_dim
+            * self.kv_dtype.byte_size()) as u64;
         let attn_flops_per_token =
             (4 * self.config.num_hidden_layers * self.config.num_attention_heads * self.config.head_dim) as f64;
         let query_and_partial_bytes = (4 * self.config.num_attention_heads * self.config.head_dim * 4) as u64;
@@ -592,56 +795,84 @@ impl LlmRunner {
         }
 
         let dist_ranks = cfg.distributed_ranks.filter(|&r| r > 1);
-        let collective = dist_ranks.and_then(|ranks| Collective::open(ranks).ok());
-
         let mut morph_trace = Vec::new();
-        let (prefill_regime, decode_regime, reclaimed_kv_gpus, decode_plan) = if let Some(ref coll) = collective
-            && let Some(ranks) = dist_ranks
-            && let Ok(profiles) = coll.device_profiles()
-            && let Ok(links) = coll.links()
-        {
-            let p_plan = self.plan_phase(
-                &profiles,
-                &links,
-                prompt_tokens.len(),
-                prompt_tokens.len(),
-                cfg.host_cpu,
-            )?;
-            let d_plan = self.plan_phase(
-                &profiles,
-                &links,
-                1,
-                prompt_tokens.len() + cfg.max_new_tokens.max(1),
-                cfg.host_cpu,
-            )?;
-            morph_trace.push(format!(
-                "prefill(seq={}): {} (tp={:.2}ms, gpus={})",
-                prompt_tokens.len(),
-                p_plan.regime,
-                p_plan.estimated_tp_ms,
-                p_plan.tp_plan.active_ranks.len()
-            ));
-            if p_plan.regime != d_plan.regime || d_plan.reclaimed_gpu_count > 0 || ranks > 1 {
-                morph_trace.push(format!(
-                    "decode(kv={}): {} (tp={:.2}ms, attn={:.2}ms, reclaimed_gpus={}, cpu_kv={})",
+        let (prefill_regime, decode_regime, reclaimed_kv_gpus, decode_plan) = if let Some(ranks) = dist_ranks {
+            let existing_coll = self
+                .distributed
+                .as_ref()
+                .map(|d| Arc::clone(&d.collective));
+            let coll = match existing_coll {
+                Some(c) => Some(c),
+                None => Collective::open(ranks).ok().map(Arc::new),
+            };
+            if let Some(coll) = coll
+                && let Ok(profiles) = coll.device_profiles()
+                && let Ok(links) = coll.links()
+            {
+                let p_plan = self.plan_phase(
+                    &profiles,
+                    &links,
+                    prompt_tokens.len(),
+                    prompt_tokens.len(),
+                    cfg.host_cpu,
+                )?;
+                let d_plan = self.plan_phase(
+                    &profiles,
+                    &links,
+                    1,
                     prompt_tokens.len() + cfg.max_new_tokens.max(1),
-                    d_plan.regime,
-                    d_plan.estimated_tp_ms,
-                    d_plan.estimated_attention_ms,
-                    d_plan.reclaimed_gpu_count,
-                    d_plan.cpu_reclaimed
+                    cfg.host_cpu,
+                )?;
+                if self.distributed.is_none() {
+                    let mut combined = d_plan.clone();
+                    if p_plan.tp_plan.active_ranks.len() >= 2 {
+                        combined.tp_plan = p_plan.tp_plan.clone();
+                    }
+                    let _ = self.attach_distributed(Arc::clone(&coll), &combined);
+                }
+                morph_trace.push(format!(
+                    "prefill(seq={}): {} (tp={:.2}ms, gpus={})",
+                    prompt_tokens.len(),
+                    p_plan.regime,
+                    p_plan.estimated_tp_ms,
+                    p_plan.tp_plan.active_ranks.len()
                 ));
+                if p_plan.regime != d_plan.regime || d_plan.reclaimed_gpu_count > 0 || ranks > 1 {
+                    morph_trace.push(format!(
+                        "decode(kv={}): {} (tp={:.2}ms, attn={:.2}ms, reclaimed_gpus={}, cpu_kv={})",
+                        prompt_tokens.len() + cfg.max_new_tokens.max(1),
+                        d_plan.regime,
+                        d_plan.estimated_tp_ms,
+                        d_plan.estimated_attention_ms,
+                        d_plan.reclaimed_gpu_count,
+                        d_plan.cpu_reclaimed
+                    ));
+                }
+                (
+                    p_plan.regime.to_owned(),
+                    d_plan.regime.to_owned(),
+                    d_plan.reclaimed_gpu_count,
+                    Some(d_plan),
+                )
+            } else {
+                ("SINGLE_GPU".to_owned(), "SINGLE_GPU".to_owned(), 0, None)
             }
-            (
-                p_plan.regime.to_owned(),
-                d_plan.regime.to_owned(),
-                d_plan.reclaimed_gpu_count,
-                Some(d_plan),
-            )
+        } else if let Some(ref dist) = self.distributed {
+            let skv_count = dist.split_kv.as_ref().map_or(0, PersistentSplitKv::worker_count);
+            let tp_count = dist.tp_mlp.as_ref().map_or(0, |t| t.active_ranks().len());
+            let regime = if skv_count >= 2 && tp_count < 2 {
+                "SPLIT_KV_RECLAIMED"
+            } else if tp_count >= 2 {
+                "ALL_GPU_SHARD"
+            } else {
+                "SINGLE_GPU"
+            };
+            (regime.to_owned(), regime.to_owned(), skv_count.saturating_sub(1) as u32, None)
         } else {
             ("SINGLE_GPU".to_owned(), "SINGLE_GPU".to_owned(), 0, None)
         };
 
+        let (_, tp_allreduce_before, _, split_kv_uploaded_before) = self.distributed_stats();
         let t_prefill = Instant::now();
         let prefill_logits = self.forward_prefill_last(prompt_tokens, 0)?;
         self.engine.synchronize()?;
@@ -655,11 +886,11 @@ impl LlmRunner {
         let mut next_tok = self.sample_last_row(&prefill_logits, &mut sampler, &history)?;
         let t_decode = Instant::now();
 
-        let use_collective_decode = cfg.distributed_ranks.is_some()
-            && collective.is_some()
-            && decode_plan
-                .as_ref()
-                .is_some_and(|p| p.split_kv_assignments.iter().filter(|a| a.kv_tokens > 0).count() > 1);
+        let has_persistent_split_kv = self
+            .distributed
+            .as_ref()
+            .is_some_and(|d| d.split_kv.is_some());
+        let _ = decode_plan;
 
         for step in 0..cfg.max_new_tokens {
             if stop_ids.contains(&next_tok) {
@@ -676,10 +907,8 @@ impl LlmRunner {
                 finish_reason = "length".to_owned();
                 break;
             }
-            let decode_logits = if use_collective_decode
-                && let (Some(coll), Some(plan)) = (collective.as_ref(), decode_plan.as_ref())
-            {
-                self.forward_token_collective(next_tok, self.cur_pos, coll, plan)?
+            let decode_logits = if has_persistent_split_kv {
+                self.forward_batch_internal(&[next_tok], self.cur_pos, true, None)?
             } else {
                 self.forward_token(next_tok, self.cur_pos)?
             };
@@ -689,6 +918,8 @@ impl LlmRunner {
         self.engine.synchronize()?;
         let decode_ms = t_decode.elapsed().as_secs_f64() * 1000.0;
         let live_vram_bytes = self.engine.memory_stats().map(|m| m.vram_used).unwrap_or(0);
+        let (tp_mlp_ranks, tp_allreduce_after, split_kv_workers, split_kv_uploaded_after) =
+            self.distributed_stats();
 
         let prefill_tok_per_sec = if prefill_ms > 0.0 {
             (prompt_tokens.len() as f64) * 1000.0 / prefill_ms
@@ -715,6 +946,11 @@ impl LlmRunner {
             finish_reason,
             live_vram_bytes,
             morph_trace,
+            tp_mlp_ranks,
+            tp_allreduce_count: tp_allreduce_after.saturating_sub(tp_allreduce_before),
+            split_kv_workers,
+            split_kv_uploaded_bytes: split_kv_uploaded_after.saturating_sub(split_kv_uploaded_before),
+            kv_dtype: self.kv_dtype,
         })
     }
 
@@ -858,6 +1094,23 @@ fn build_attention_mask(
     }
     let m = Tensor::from_f32(&mask, &[1, seq_len, total_len])?;
     m.broadcast_to(&[num_heads, seq_len, total_len])
+}
+
+fn pack_head_seq_to_seq_head(
+    src: &[f32],
+    num_kv_heads: usize,
+    seq_len: usize,
+    head_dim: usize,
+) -> Vec<f32> {
+    let mut out = vec![0.0f32; seq_len * num_kv_heads * head_dim];
+    for s in 0..seq_len {
+        for h in 0..num_kv_heads {
+            let src_off = (h * seq_len + s) * head_dim;
+            let dst_off = (s * num_kv_heads + h) * head_dim;
+            out[dst_off..dst_off + head_dim].copy_from_slice(&src[src_off..src_off + head_dim]);
+        }
+    }
+    out
 }
 
 fn slice_kv_tokens(

@@ -269,6 +269,9 @@ fn collective_gemm_bias_act_shader() {
 #[test]
 fn collective_split_kv_attn_shader() {
     validate("collective_split_kv_attn", include_str!("../../collective/vulkan/split_kv_attn.wgsl"));
+    validate("collective_kv_append", include_str!("../../collective/vulkan/kv_append.wgsl"));
+    validate("collective_gated_act_mul", include_str!("../../collective/vulkan/gated_act_mul.wgsl"));
+    validate("collective_linear_trans_b", include_str!("../../collective/vulkan/linear_trans_b.wgsl"));
 }
 
 #[test]
@@ -284,11 +287,17 @@ fn collective_vram_bw_and_elem_mul_shaders() {
 
 #[test]
 fn f16_and_transformer_shaders() {
-    // Pure f32 transformer primitives validate with zero capabilities:
+    // Pure f32 / bitwise f16-pair transformer primitives validate with zero capabilities:
     validate("embedding_f32", crate::kernels::nn::embedding::EMBEDDING_F32_WGSL);
     validate("rope_f32", crate::kernels::nn::rope::ROPE_F32_WGSL);
     validate("kv_cache_append_f32", crate::kernels::nn::kv_cache::KV_CACHE_APPEND_F32_WGSL);
+    validate("kv_cache_append_f16", crate::kernels::nn::kv_cache::KV_CACHE_APPEND_F16_WGSL);
+    validate("kv_cache_unpack_f16", crate::kernels::nn::kv_cache::KV_CACHE_UNPACK_F16_WGSL);
     validate("gqa_decode_attn_f32", crate::kernels::nn::gqa_decode_attn::GQA_DECODE_ATTN_F32_WGSL);
+    validate(
+        "gqa_decode_attn_f16_kv",
+        crate::kernels::nn::gqa_decode_attn::GQA_DECODE_ATTN_F16_KV_WGSL,
+    );
 
     // Portable f16 shaders use standard WGSL 1.0 pack2x16float/unpack2x16float (no `enable f16;`):
     let f16_in_f32 = Capabilities::SHADER_FLOAT16_IN_FLOAT32;

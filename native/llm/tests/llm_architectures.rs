@@ -10,11 +10,12 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use hc4rs::io::gguf::{GgufValue, GgufWriter};
 use hc4rs::{
-    Collective, DType, DeviceProfileC, Engine, HostCpuProfile, LinkInfo, QuantType, RolePlan, SplitKvAssignment,
-    DeviceRole, TRANSPORT_HOST_STAGED,
+    Collective, DType, DeviceProfileC, DeviceRole, Engine, HOST_CPU_RANK, HostCpuProfile, LinkInfo, QuantType,
+    RolePlan, ShardAllocation, SplitKvAssignment, TRANSPORT_HOST_STAGED,
 };
 use hc4x_llm::{
     ChatMessage, ChatRole, GenerationConfig, LlmRunner, Model, ModelArch, ModelConfig,
@@ -669,7 +670,7 @@ fn llama3_gguf_q4_k_q6_k_interleaved_rope_matches_f64_reference() {
     assert_eq!(model.config.arch, ModelArch::Llama);
     assert!(model.config.rope_interleaved);
     let cfg = model.config.clone();
-    let (mut runner, _tok, _chat) = model.into_runner(64).unwrap();
+    let (mut runner, _tok, _chat) = model.into_runner_with_kv_dtype(64, DType::F32).unwrap();
 
     let ref_layers = [&l0, &l1]
         .iter()
@@ -756,7 +757,7 @@ fn qwen3_gguf_qk_rmsnorm_and_qkv_biases_matches_f64_reference() {
     assert_eq!(model.config.arch, ModelArch::Qwen3);
     assert!(!model.config.rope_interleaved);
     let cfg = model.config.clone();
-    let (mut runner, _tok, _chat) = model.into_runner(64).unwrap();
+    let (mut runner, _tok, _chat) = model.into_runner_with_kv_dtype(64, DType::F32).unwrap();
 
     let ref_layers = [&l0, &l1]
         .iter()
@@ -941,7 +942,7 @@ fn dense_gemma_gguf_and_safetensors_4norm_geglu_softcap_sliding_window_match_f64
     assert!((m_gguf.config.embed_scale - (HIDDEN as f32).sqrt()).abs() < 1e-4);
     assert!(m_gguf.config.use_geglu);
     let cfg_gguf = m_gguf.config.clone();
-    let (mut r_gguf, _, _) = m_gguf.into_runner(64).unwrap();
+    let (mut r_gguf, _, _) = m_gguf.into_runner_with_kv_dtype(64, DType::F32).unwrap();
     assert_prefill_decode_matches_reference(
         &mut r_gguf,
         &cfg_gguf,
@@ -956,7 +957,7 @@ fn dense_gemma_gguf_and_safetensors_4norm_geglu_softcap_sliding_window_match_f64
     // Verify HF Safetensors Gemma3 (+1.0 norm convention yields identical outputs!)
     let m_hf = Model::load_with_dtype(&hf_dir, DType::F32).unwrap();
     let cfg_hf = m_hf.config.clone();
-    let (mut r_hf, _, _) = m_hf.into_runner(64).unwrap();
+    let (mut r_hf, _, _) = m_hf.into_runner_with_kv_dtype(64, DType::F32).unwrap();
     assert_prefill_decode_matches_reference(
         &mut r_hf,
         &cfg_hf,
@@ -1079,7 +1080,7 @@ fn live_auto_morphing_t4_prefill_and_split_kv_collective_decode_parity() {
     w.write_to_file(&path).unwrap();
 
     let model = Model::load(&path).unwrap();
-    let (mut runner, _, _) = model.into_runner(64).unwrap();
+    let (mut runner, _, _) = model.into_runner_with_kv_dtype(64, DType::F32).unwrap();
 
     // 1. Kaggle 2x Tesla T4 + Host CPU: Prefill (seq_len=39) MUST NEVER choose CPU_IN_PLACE
     let t4 = DeviceProfileC {
@@ -1292,7 +1293,7 @@ fn prefill_last_s8_batched_and_sliced_matches_f64_reference() {
 
     let model = Model::load(&path).unwrap();
     let cfg = model.config.clone();
-    let (mut runner, _, _) = model.into_runner(64).unwrap();
+    let (mut runner, _, _) = model.into_runner_with_kv_dtype(64, DType::F32).unwrap();
     let seq8 = [1u32, 4, 7, 11, 15, 19, 23, 27];
     let last_logits = runner.forward_prefill_last(&seq8, 0).unwrap();
     assert_eq!(last_logits.shape(), &[1, VOCAB]);
@@ -1331,3 +1332,663 @@ fn prefill_last_s8_batched_and_sliced_matches_f64_reference() {
     );
     let _ = fs::remove_file(&path);
 }
+
+#[test]
+fn f16_kv_cache_parity_and_50pct_vram_savings() {
+    // Test A: Verify Qwen3 GGUF (Q4_K+Q6_K) and Dense Gemma (F32 4-norm+GeGLU+softcap+sliding_window)
+    // using default DType::F16 KV-cache use strictly 50% KV VRAM vs DType::F32 and match f64 <= 2e-2
+    // with identical greedy tokens across Prefill + 4 Decode steps.
+    let tmp = std::env::temp_dir();
+    let qwen_path = tmp.join("hc4x_test_17b_f16kv_qwen3.gguf");
+    let gemma_dir = tmp.join("hc4x_test_17b_f16kv_gemma_hf");
+    let _ = fs::remove_dir_all(&gemma_dir);
+    fs::create_dir_all(&gemma_dir).unwrap();
+
+    // 1. Qwen3 GGUF
+    {
+        let (embd_bytes, embd_f64) = make_deterministic_q6_k(VOCAB, HIDDEN, 11_100);
+        let (norm_f32, norm_f64) = make_deterministic_vec_f32(HIDDEN, 1.0, 0.1, 11_200);
+        let l0 = build_synth_layer_quant(11_300);
+        let l1 = build_synth_layer_quant(11_600);
+
+        let mut w = GgufWriter::new();
+        w.set_metadata("general.architecture", GgufValue::String("qwen3".into()));
+        w.set_metadata("qwen3.vocab_size", GgufValue::U32(VOCAB as u32));
+        w.set_metadata("qwen3.embedding_length", GgufValue::U32(HIDDEN as u32));
+        w.set_metadata("qwen3.feed_forward_length", GgufValue::U32(INTER as u32));
+        w.set_metadata("qwen3.block_count", GgufValue::U32(LAYERS as u32));
+        w.set_metadata("qwen3.attention.head_count", GgufValue::U32(HEADS as u32));
+        w.set_metadata("qwen3.attention.head_count_kv", GgufValue::U32(KV_HEADS as u32));
+        w.set_metadata("qwen3.attention.key_length", GgufValue::U32(HEAD_DIM as u32));
+        w.set_metadata("qwen3.attention.layer_norm_rms_epsilon", GgufValue::F32(EPS));
+        w.set_metadata("qwen3.rope.freq_base", GgufValue::F32(1_000_000.0));
+        w.set_metadata("qwen3.context_length", GgufValue::U32(128));
+        write_simple_gpt2_gguf_tokenizer(&mut w);
+        w.add_quantized("token_embd.weight", &[VOCAB, HIDDEN], QuantType::Q6_K, embd_bytes).unwrap();
+        w.add_f32("output_norm.weight", &[HIDDEN], &norm_f32).unwrap();
+        for (idx, l) in [&l0, &l1].iter().enumerate() {
+            let p = format!("blk.{idx}");
+            w.add_f32(format!("{p}.attn_norm.weight"), &[HIDDEN], &l.attn_norm_f32).unwrap();
+            w.add_quantized(format!("{p}.attn_q.weight"), &[HIDDEN, HIDDEN], QuantType::Q4_K, l.q_bytes.clone()).unwrap();
+            w.add_quantized(format!("{p}.attn_k.weight"), &[KV_HEADS * HEAD_DIM, HIDDEN], QuantType::Q4_K, l.k_bytes.clone()).unwrap();
+            w.add_quantized(format!("{p}.attn_v.weight"), &[KV_HEADS * HEAD_DIM, HIDDEN], QuantType::Q4_K, l.v_bytes.clone()).unwrap();
+            w.add_quantized(format!("{p}.attn_output.weight"), &[HIDDEN, HIDDEN], QuantType::Q4_K, l.o_bytes.clone()).unwrap();
+            w.add_f32(format!("{p}.attn_q.bias"), &[HIDDEN], &l.q_bias_f32).unwrap();
+            w.add_f32(format!("{p}.attn_k.bias"), &[KV_HEADS * HEAD_DIM], &l.k_bias_f32).unwrap();
+            w.add_f32(format!("{p}.attn_v.bias"), &[KV_HEADS * HEAD_DIM], &l.v_bias_f32).unwrap();
+            w.add_f32(format!("{p}.attn_q_norm.weight"), &[HEAD_DIM], &l.q_norm_f32).unwrap();
+            w.add_f32(format!("{p}.attn_k_norm.weight"), &[HEAD_DIM], &l.k_norm_f32).unwrap();
+            w.add_f32(format!("{p}.ffn_norm.weight"), &[HIDDEN], &l.ffn_norm_f32).unwrap();
+            w.add_quantized(format!("{p}.ffn_gate.weight"), &[INTER, HIDDEN], QuantType::Q4_K, l.gate_bytes.clone()).unwrap();
+            w.add_quantized(format!("{p}.ffn_up.weight"), &[INTER, HIDDEN], QuantType::Q4_K, l.up_bytes.clone()).unwrap();
+            w.add_quantized(format!("{p}.ffn_down.weight"), &[HIDDEN, INTER], QuantType::Q4_K, l.down_bytes.clone()).unwrap();
+        }
+        w.write_to_file(&qwen_path).unwrap();
+
+        let m_f16 = Model::load(&qwen_path).unwrap();
+        let cfg = m_f16.config.clone();
+        let (mut r_f16, _, _) = m_f16.into_runner(64).unwrap();
+        assert_eq!(r_f16.kv_dtype(), DType::F16);
+
+        let m_f32 = Model::load(&qwen_path).unwrap();
+        let (mut r_f32, _, _) = m_f32.into_runner_with_kv_dtype(64, DType::F32).unwrap();
+        assert_eq!(r_f32.kv_dtype(), DType::F32);
+        assert_eq!(r_f16.kv_cache_bytes() * 2, r_f32.kv_cache_bytes());
+
+        let ref_layers: Vec<RefLayer<'_>> = [&l0, &l1]
+            .iter()
+            .map(|l| RefLayer {
+                attn_norm: &l.attn_norm_f64,
+                post_attn_norm: None,
+                q_proj: &l.q_f64,
+                k_proj: &l.k_f64,
+                v_proj: &l.v_f64,
+                o_proj: &l.o_f64,
+                q_bias: Some(&l.q_bias_f64),
+                k_bias: Some(&l.k_bias_f64),
+                v_bias: Some(&l.v_bias_f64),
+                q_norm: Some(&l.q_norm_f64),
+                k_norm: Some(&l.k_norm_f64),
+                ffn_norm: &l.ffn_norm_f64,
+                post_ffn_norm: None,
+                gate_proj: &l.gate_f64,
+                up_proj: &l.up_f64,
+                down_proj: &l.down_f64,
+            })
+            .collect();
+
+        assert_prefill_decode_matches_reference(&mut r_f16, &cfg, &embd_f64, &norm_f64, &embd_f64, &ref_layers, 2e-2, "Qwen3-F16KV");
+        r_f16.reset();
+        r_f32.reset();
+        let pf16 = r_f16.forward_prefill_last(&[2, 5, 9, 13, 17], 0).unwrap();
+        let pf32 = r_f32.forward_prefill_last(&[2, 5, 9, 13, 17], 0).unwrap();
+        let mut t16 = vec![r_f16.greedy_next_token_id(&pf16).unwrap()];
+        let mut t32 = vec![r_f32.greedy_next_token_id(&pf32).unwrap()];
+        for step in 0..4 {
+            let l16 = r_f16.forward_token(*t16.last().unwrap(), 5 + step).unwrap();
+            let l32 = r_f32.forward_token(*t32.last().unwrap(), 5 + step).unwrap();
+            t16.push(r_f16.greedy_next_token_id(&l16).unwrap());
+            t32.push(r_f32.greedy_next_token_id(&l32).unwrap());
+        }
+        assert_eq!(t16, t32, "Qwen3 F16 KV greedy tokens must match F32 KV 100%");
+    }
+
+    // 2. Dense Gemma Safetensors
+    {
+        let (embd_f32, embd_f64) = make_deterministic_vec_f32(VOCAB * HIDDEN, 0.0, 0.08, 12_000);
+        let (out_norm_f32, out_norm_f64) = make_deterministic_vec_f32(HIDDEN, 1.0, 0.1, 12_100);
+        let make_l = |seed: u64| {
+            let kv_dim = KV_HEADS * HEAD_DIM;
+            (
+                make_deterministic_vec_f32(HIDDEN, 1.0, 0.1, seed + 1),
+                make_deterministic_vec_f32(HIDDEN, 1.0, 0.12, seed + 2),
+                make_deterministic_vec_f32(HIDDEN * HIDDEN, 0.0, 0.06, seed + 3),
+                make_deterministic_vec_f32(kv_dim * HIDDEN, 0.0, 0.06, seed + 4),
+                make_deterministic_vec_f32(kv_dim * HIDDEN, 0.0, 0.06, seed + 5),
+                make_deterministic_vec_f32(HIDDEN * HIDDEN, 0.0, 0.06, seed + 6),
+                make_deterministic_vec_f32(HEAD_DIM, 1.0, 0.1, seed + 7),
+                make_deterministic_vec_f32(HEAD_DIM, 1.0, 0.1, seed + 8),
+                make_deterministic_vec_f32(HIDDEN, 1.0, 0.1, seed + 9),
+                make_deterministic_vec_f32(HIDDEN, 1.0, 0.12, seed + 10),
+                make_deterministic_vec_f32(INTER * HIDDEN, 0.0, 0.06, seed + 11),
+                make_deterministic_vec_f32(INTER * HIDDEN, 0.0, 0.06, seed + 12),
+                make_deterministic_vec_f32(HIDDEN * INTER, 0.0, 0.06, seed + 13),
+            )
+        };
+        let l0 = make_l(12_300);
+        let l1 = make_l(12_600);
+        let sub1 = |v: &[f32]| -> Vec<f32> { v.iter().map(|x| x - 1.0).collect() };
+        let cfg_json = format!(
+            r#"{{
+                "model_type": "gemma3_text",
+                "vocab_size": {VOCAB},
+                "hidden_size": {HIDDEN},
+                "intermediate_size": {INTER},
+                "num_hidden_layers": {LAYERS},
+                "num_attention_heads": {HEADS},
+                "num_key_value_heads": {KV_HEADS},
+                "head_dim": {HEAD_DIM},
+                "rms_norm_eps": {EPS},
+                "rope_theta": 1000000.0,
+                "sliding_window": 3,
+                "sliding_window_pattern": 2,
+                "attn_logit_softcapping": 30.0,
+                "final_logit_softcapping": 30.0,
+                "tie_word_embeddings": true
+            }}"#
+        );
+        fs::write(gemma_dir.join("config.json"), cfg_json).unwrap();
+        write_simple_hf_tokenizer(&gemma_dir.join("tokenizer.json"));
+        let mut sw = SafetensorsWriter::new();
+        sw.add_f32("model.embed_tokens.weight", &[VOCAB, HIDDEN], &embd_f32);
+        sw.add_f32("model.norm.weight", &[HIDDEN], &sub1(&out_norm_f32));
+        for (idx, l) in [&l0, &l1].iter().enumerate() {
+            let p = format!("model.layers.{idx}");
+            sw.add_f32(format!("{p}.input_layernorm.weight"), &[HIDDEN], &sub1(&l.0 .0));
+            sw.add_f32(format!("{p}.post_attention_layernorm.weight"), &[HIDDEN], &sub1(&l.1 .0));
+            sw.add_f32(format!("{p}.self_attn.q_proj.weight"), &[HIDDEN, HIDDEN], &l.2 .0);
+            sw.add_f32(format!("{p}.self_attn.k_proj.weight"), &[KV_HEADS * HEAD_DIM, HIDDEN], &l.3 .0);
+            sw.add_f32(format!("{p}.self_attn.v_proj.weight"), &[KV_HEADS * HEAD_DIM, HIDDEN], &l.4 .0);
+            sw.add_f32(format!("{p}.self_attn.o_proj.weight"), &[HIDDEN, HIDDEN], &l.5 .0);
+            sw.add_f32(format!("{p}.self_attn.q_norm.weight"), &[HEAD_DIM], &sub1(&l.6 .0));
+            sw.add_f32(format!("{p}.self_attn.k_norm.weight"), &[HEAD_DIM], &sub1(&l.7 .0));
+            sw.add_f32(format!("{p}.pre_feedforward_layernorm.weight"), &[HIDDEN], &sub1(&l.8 .0));
+            sw.add_f32(format!("{p}.post_feedforward_layernorm.weight"), &[HIDDEN], &sub1(&l.9 .0));
+            sw.add_f32(format!("{p}.mlp.gate_proj.weight"), &[INTER, HIDDEN], &l.10 .0);
+            sw.add_f32(format!("{p}.mlp.up_proj.weight"), &[INTER, HIDDEN], &l.11 .0);
+            sw.add_f32(format!("{p}.mlp.down_proj.weight"), &[HIDDEN, INTER], &l.12 .0);
+        }
+        sw.write_to_file(gemma_dir.join("model.safetensors")).unwrap();
+
+        let m_f16 = Model::load_with_dtype(&gemma_dir, DType::F32).unwrap();
+        let cfg = m_f16.config.clone();
+        let (mut r_f16, _, _) = m_f16.into_runner(64).unwrap();
+        let m_f32 = Model::load_with_dtype(&gemma_dir, DType::F32).unwrap();
+        let (mut r_f32, _, _) = m_f32.into_runner_with_kv_dtype(64, DType::F32).unwrap();
+        assert_eq!(r_f16.kv_cache_bytes() * 2, r_f32.kv_cache_bytes());
+
+        let ref_layers: Vec<RefLayer<'_>> = [&l0, &l1]
+            .iter()
+            .map(|l| RefLayer {
+                attn_norm: &l.0 .1,
+                post_attn_norm: Some(&l.1 .1),
+                q_proj: &l.2 .1,
+                k_proj: &l.3 .1,
+                v_proj: &l.4 .1,
+                o_proj: &l.5 .1,
+                q_bias: None,
+                k_bias: None,
+                v_bias: None,
+                q_norm: Some(&l.6 .1),
+                k_norm: Some(&l.7 .1),
+                ffn_norm: &l.8 .1,
+                post_ffn_norm: Some(&l.9 .1),
+                gate_proj: &l.10 .1,
+                up_proj: &l.11 .1,
+                down_proj: &l.12 .1,
+            })
+            .collect();
+        assert_prefill_decode_matches_reference(&mut r_f16, &cfg, &embd_f64, &out_norm_f64, &embd_f64, &ref_layers, 2e-2, "Gemma3-F16KV");
+        r_f16.reset();
+        r_f32.reset();
+
+        let pf16 = r_f16.forward_prefill_last(&[2, 5, 9, 13, 17], 0).unwrap();
+        let pf32 = r_f32.forward_prefill_last(&[2, 5, 9, 13, 17], 0).unwrap();
+        let mut t16 = vec![r_f16.greedy_next_token_id(&pf16).unwrap()];
+        let mut t32 = vec![r_f32.greedy_next_token_id(&pf32).unwrap()];
+        for step in 0..4 {
+            let l16 = r_f16.forward_token(*t16.last().unwrap(), 5 + step).unwrap();
+            let l32 = r_f32.forward_token(*t32.last().unwrap(), 5 + step).unwrap();
+            t16.push(r_f16.greedy_next_token_id(&l16).unwrap());
+            t32.push(r_f32.greedy_next_token_id(&l32).unwrap());
+        }
+        assert_eq!(t16, t32, "Gemma3 F16 KV greedy tokens must match F32 KV 100%");
+    }
+
+    let _ = fs::remove_file(&qwen_path);
+    let _ = fs::remove_dir_all(&gemma_dir);
+}
+
+#[test]
+fn multi_gpu_tp_mlp_q4k_f16_f32_parity_and_allreduce_proof() {
+    // Test B: Verify real Multi-GPU Tensor-Parallel MLP across Q4_K+Q6_K GGUF, F16 Safetensors,
+    // and F32 Safetensors (inter = 512 >= 2 * 256 so Q4_K aligns cleanly on 2 ranks).
+    const INTER_TP: usize = 512;
+    let tmp = std::env::temp_dir();
+    let gguf_path = tmp.join("hc4x_test_17b_tp_q4k.gguf");
+    let hf_dir = tmp.join("hc4x_test_17b_tp_hf");
+    let _ = fs::remove_dir_all(&hf_dir);
+    fs::create_dir_all(&hf_dir).unwrap();
+
+    let t4 = DeviceProfileC {
+        rank: 0,
+        vendor_id: 0x10DE,
+        device_id: 0x1EB8,
+        device_type: 2,
+        vram_bytes: 15 * 1024 * 1024 * 1024,
+        compute_gflops: 3000.0,
+        vram_bandwidth_gbps: 256.0,
+    };
+    let mut t4_1 = t4;
+    t4_1.rank = 1;
+    let devices = [t4, t4_1];
+    let links = [
+        LinkInfo {
+            src_rank: 0,
+            dst_rank: 1,
+            bandwidth_gbps: 12.0,
+            transport: TRANSPORT_HOST_STAGED,
+            loopback: 0,
+            latency_us: 15.0,
+        },
+        LinkInfo {
+            src_rank: 1,
+            dst_rank: 0,
+            bandwidth_gbps: 12.0,
+            transport: TRANSPORT_HOST_STAGED,
+            loopback: 0,
+            latency_us: 15.0,
+        },
+    ];
+
+    let build_2rank_tp_plan = |runner: &LlmRunner| -> RolePlan {
+        let mut plan = runner
+            .plan_phase(&devices, &links, 8, 8, HostCpuProfile::disabled())
+            .unwrap();
+        plan.tp_plan.active_ranks = vec![0, 1];
+        plan.tp_plan.allocations = vec![
+            ShardAllocation {
+                rank: 0,
+                units: (INTER_TP / 2) as u64,
+                share_ratio: 0.5,
+                estimated_compute_ms: 0.1,
+                estimated_memory_bytes: 0,
+                excluded_as_straggler: false,
+                vram_units: (INTER_TP / 2) as u64,
+                host_stream_units: 0,
+                disk_stream_units: 0,
+                cpu_in_place_units: 0,
+            },
+            ShardAllocation {
+                rank: 1,
+                units: (INTER_TP / 2) as u64,
+                share_ratio: 0.5,
+                estimated_compute_ms: 0.1,
+                estimated_memory_bytes: 0,
+                excluded_as_straggler: false,
+                vram_units: (INTER_TP / 2) as u64,
+                host_stream_units: 0,
+                disk_stream_units: 0,
+                cpu_in_place_units: 0,
+            },
+        ];
+        plan.split_kv_assignments.clear();
+        plan
+    };
+
+    // 1. Q4_K + Q6_K GGUF with INTER_TP = 512
+    {
+        let (embd_bytes, _) = make_deterministic_q6_k(VOCAB, HIDDEN, 13_100);
+        let (norm_f32, _) = make_deterministic_vec_f32(HIDDEN, 1.0, 0.1, 13_200);
+        let mut w = GgufWriter::new();
+        w.set_metadata("general.architecture", GgufValue::String("qwen2".into()));
+        w.set_metadata("qwen2.vocab_size", GgufValue::U32(VOCAB as u32));
+        w.set_metadata("qwen2.embedding_length", GgufValue::U32(HIDDEN as u32));
+        w.set_metadata("qwen2.feed_forward_length", GgufValue::U32(INTER_TP as u32));
+        w.set_metadata("qwen2.block_count", GgufValue::U32(LAYERS as u32));
+        w.set_metadata("qwen2.attention.head_count", GgufValue::U32(HEADS as u32));
+        w.set_metadata("qwen2.attention.head_count_kv", GgufValue::U32(KV_HEADS as u32));
+        w.set_metadata("qwen2.attention.key_length", GgufValue::U32(HEAD_DIM as u32));
+        w.set_metadata("qwen2.attention.layer_norm_rms_epsilon", GgufValue::F32(EPS));
+        w.set_metadata("qwen2.rope.freq_base", GgufValue::F32(100_000.0));
+        w.set_metadata("qwen2.context_length", GgufValue::U32(64));
+        write_simple_gpt2_gguf_tokenizer(&mut w);
+        w.add_quantized("token_embd.weight", &[VOCAB, HIDDEN], QuantType::Q6_K, embd_bytes).unwrap();
+        w.add_f32("output_norm.weight", &[HIDDEN], &norm_f32).unwrap();
+        for l in 0..LAYERS {
+            let base = 13_300 + (l as u64) * 100;
+            let lw = build_synth_layer_quant(base);
+            let (g_b, _) = make_deterministic_q4_k(INTER_TP, HIDDEN, base + 50);
+            let (u_b, _) = make_deterministic_q4_k(INTER_TP, HIDDEN, base + 60);
+            let (d_b, _) = make_deterministic_q4_k(HIDDEN, INTER_TP, base + 70);
+            w.add_f32(format!("blk.{l}.attn_norm.weight"), &[HIDDEN], &lw.attn_norm_f32).unwrap();
+            w.add_quantized(format!("blk.{l}.attn_q.weight"), &[HIDDEN, HIDDEN], QuantType::Q4_K, lw.q_bytes).unwrap();
+            w.add_quantized(format!("blk.{l}.attn_k.weight"), &[KV_HEADS * HEAD_DIM, HIDDEN], QuantType::Q4_K, lw.k_bytes).unwrap();
+            w.add_quantized(format!("blk.{l}.attn_v.weight"), &[KV_HEADS * HEAD_DIM, HIDDEN], QuantType::Q4_K, lw.v_bytes).unwrap();
+            w.add_quantized(format!("blk.{l}.attn_output.weight"), &[HIDDEN, HIDDEN], QuantType::Q4_K, lw.o_bytes).unwrap();
+            w.add_f32(format!("blk.{l}.ffn_norm.weight"), &[HIDDEN], &lw.ffn_norm_f32).unwrap();
+            w.add_quantized(format!("blk.{l}.ffn_gate.weight"), &[INTER_TP, HIDDEN], QuantType::Q4_K, g_b).unwrap();
+            w.add_quantized(format!("blk.{l}.ffn_up.weight"), &[INTER_TP, HIDDEN], QuantType::Q4_K, u_b).unwrap();
+            w.add_quantized(format!("blk.{l}.ffn_down.weight"), &[HIDDEN, INTER_TP], QuantType::Q4_K, d_b).unwrap();
+        }
+        w.write_to_file(&gguf_path).unwrap();
+
+        let (mut r_single, _, _) = Model::load(&gguf_path).unwrap().into_runner_with_kv_dtype(64, DType::F32).unwrap();
+        let (mut r_tp, _, _) = Model::load(&gguf_path).unwrap().into_runner_with_kv_dtype(64, DType::F32).unwrap();
+        let coll = Arc::new(Collective::open(2).unwrap());
+        let tp_plan = build_2rank_tp_plan(&r_tp);
+        r_tp.attach_distributed(coll, &tp_plan).unwrap();
+
+        let prompt = [1u32, 4, 7, 11];
+        let pf_s = r_single.forward_prefill_last(&prompt, 0).unwrap();
+        let pf_tp = r_tp.forward_prefill_last(&prompt, 0).unwrap();
+        let max_pf = pf_s.to_f32_vec().unwrap().iter().zip(pf_tp.to_f32_vec().unwrap()).map(|(a, b)| (*a - b).abs()).fold(0.0f32, f32::max);
+        assert!(max_pf <= 1e-3, "Q4_K TP Prefill logits mismatch: max_diff={max_pf}");
+
+        let mut g_cfg = GenerationConfig {
+            max_new_tokens: 4,
+            sampler: SamplerConfig::greedy(),
+            stop_token_ids: vec![VOCAB as u32 + 100],
+            ..GenerationConfig::default()
+        };
+        let stats_single = r_single.generate(&prompt, &g_cfg, |_| true).unwrap();
+        g_cfg.distributed_ranks = None; // runtime already attached
+        let stats_tp = r_tp.generate(&prompt, &g_cfg, |_| true).unwrap();
+        assert_eq!(stats_tp.tp_mlp_ranks, vec![0, 1]);
+        assert_eq!(stats_tp.tokens, stats_single.tokens, "Q4_K TP generated tokens must match 100%");
+        let num_steps = (1 + stats_tp.generated_tokens.saturating_sub(1)) as u64;
+        assert_eq!(stats_tp.tp_allreduce_count, (LAYERS as u64) * num_steps);
+    }
+
+    // 2. Safetensors F16 and F32 TP MLP parity
+    {
+        let (embd_f32, _) = make_deterministic_vec_f32(VOCAB * HIDDEN, 0.0, 0.05, 14_000);
+        let (norm_f32, _) = make_deterministic_vec_f32(HIDDEN, 1.0, 0.08, 14_100);
+        let cfg_json = format!(
+            r#"{{
+                "model_type": "qwen2",
+                "vocab_size": {VOCAB},
+                "hidden_size": {HIDDEN},
+                "intermediate_size": {INTER_TP},
+                "num_hidden_layers": {LAYERS},
+                "num_attention_heads": {HEADS},
+                "num_key_value_heads": {KV_HEADS},
+                "head_dim": {HEAD_DIM},
+                "rms_norm_eps": {EPS},
+                "rope_theta": 100000.0,
+                "tie_word_embeddings": true
+            }}"#
+        );
+        fs::write(hf_dir.join("config.json"), cfg_json).unwrap();
+        write_simple_hf_tokenizer(&hf_dir.join("tokenizer.json"));
+        let mut sw = SafetensorsWriter::new();
+        sw.add_f32("model.embed_tokens.weight", &[VOCAB, HIDDEN], &embd_f32);
+        sw.add_f32("model.norm.weight", &[HIDDEN], &norm_f32);
+        for l in 0..LAYERS {
+            let s = 14_200 + (l as u64) * 50;
+            let p = format!("model.layers.{l}");
+            sw.add_f32(format!("{p}.input_layernorm.weight"), &[HIDDEN], &make_deterministic_vec_f32(HIDDEN, 1.0, 0.08, s + 1).0);
+            sw.add_f32(format!("{p}.self_attn.q_proj.weight"), &[HIDDEN, HIDDEN], &make_deterministic_vec_f32(HIDDEN * HIDDEN, 0.0, 0.04, s + 2).0);
+            sw.add_f32(format!("{p}.self_attn.k_proj.weight"), &[KV_HEADS * HEAD_DIM, HIDDEN], &make_deterministic_vec_f32(KV_HEADS * HEAD_DIM * HIDDEN, 0.0, 0.04, s + 3).0);
+            sw.add_f32(format!("{p}.self_attn.v_proj.weight"), &[KV_HEADS * HEAD_DIM, HIDDEN], &make_deterministic_vec_f32(KV_HEADS * HEAD_DIM * HIDDEN, 0.0, 0.04, s + 4).0);
+            sw.add_f32(format!("{p}.self_attn.o_proj.weight"), &[HIDDEN, HIDDEN], &make_deterministic_vec_f32(HIDDEN * HIDDEN, 0.0, 0.04, s + 5).0);
+            sw.add_f32(format!("{p}.post_attention_layernorm.weight"), &[HIDDEN], &make_deterministic_vec_f32(HIDDEN, 1.0, 0.08, s + 6).0);
+            sw.add_f32(format!("{p}.mlp.gate_proj.weight"), &[INTER_TP, HIDDEN], &make_deterministic_vec_f32(INTER_TP * HIDDEN, 0.0, 0.04, s + 7).0);
+            sw.add_f32(format!("{p}.mlp.up_proj.weight"), &[INTER_TP, HIDDEN], &make_deterministic_vec_f32(INTER_TP * HIDDEN, 0.0, 0.04, s + 8).0);
+            sw.add_f32(format!("{p}.mlp.down_proj.weight"), &[HIDDEN, INTER_TP], &make_deterministic_vec_f32(HIDDEN * INTER_TP, 0.0, 0.04, s + 9).0);
+        }
+        sw.write_to_file(hf_dir.join("model.safetensors")).unwrap();
+
+        for w_dtype in [DType::F16, DType::F32] {
+            let (mut r_single, _, _) = Model::load_with_dtype(&hf_dir, w_dtype).unwrap().into_runner_with_kv_dtype(64, DType::F32).unwrap();
+            let (mut r_tp, _, _) = Model::load_with_dtype(&hf_dir, w_dtype).unwrap().into_runner_with_kv_dtype(64, DType::F32).unwrap();
+            let coll = Arc::new(Collective::open(2).unwrap());
+            let tp_plan = build_2rank_tp_plan(&r_tp);
+            r_tp.attach_distributed(coll, &tp_plan).unwrap();
+
+            let prompt = [2u32, 5, 8, 12];
+            let pf_s = r_single.forward_prefill_last(&prompt, 0).unwrap();
+            let pf_tp = r_tp.forward_prefill_last(&prompt, 0).unwrap();
+            let max_pf = pf_s.to_f32_vec().unwrap().iter().zip(pf_tp.to_f32_vec().unwrap()).map(|(a, b)| (*a - b).abs()).fold(0.0f32, f32::max);
+            assert!(max_pf <= 1e-3, "{w_dtype:?} TP Prefill parity failed: max_diff={max_pf}");
+
+            let tok = r_single.greedy_next_token_id(&pf_s).unwrap();
+            let dec_s = r_single.forward_token(tok, prompt.len()).unwrap();
+            let dec_tp = r_tp.forward_token(tok, prompt.len()).unwrap();
+            let max_dec = dec_s.to_f32_vec().unwrap().iter().zip(dec_tp.to_f32_vec().unwrap()).map(|(a, b)| (*a - b).abs()).fold(0.0f32, f32::max);
+            assert!(max_dec <= 1e-3, "{w_dtype:?} TP Decode parity failed: max_diff={max_dec}");
+        }
+    }
+
+    let _ = fs::remove_file(&gguf_path);
+    let _ = fs::remove_dir_all(&hf_dir);
+}
+
+#[test]
+fn persistent_zero_reupload_split_kv_decode_proof() {
+    // Test C: Run 5 consecutive Decode steps (T = 10..14) with 3 persistent Split-KV workers
+    // (GPU 0 + Reclaimed GPU 1 + Host CPU). Assert uploaded bytes per Decode step equals strictly
+    // 1 token's KV bytes (O(1), zero full-cache re-upload) and logits match f64 reference <= 1e-3.
+    let mut path = std::env::temp_dir();
+    path.push("hc4x_test_17b_persistent_splitkv.gguf");
+
+    let (embd_bytes, embd_f64) = make_deterministic_q6_k(VOCAB, HIDDEN, 15_100);
+    let (norm_f32, norm_f64) = make_deterministic_vec_f32(HIDDEN, 1.0, 0.1, 15_200);
+    let layers_s: Vec<_> = (0..LAYERS).map(|l| build_synth_layer_quant(15_300 + (l as u64) * 100)).collect();
+
+    let mut w = GgufWriter::new();
+    w.set_metadata("general.architecture", GgufValue::String("qwen2".into()));
+    w.set_metadata("qwen2.vocab_size", GgufValue::U32(VOCAB as u32));
+    w.set_metadata("qwen2.embedding_length", GgufValue::U32(HIDDEN as u32));
+    w.set_metadata("qwen2.feed_forward_length", GgufValue::U32(INTER as u32));
+    w.set_metadata("qwen2.block_count", GgufValue::U32(LAYERS as u32));
+    w.set_metadata("qwen2.attention.head_count", GgufValue::U32(HEADS as u32));
+    w.set_metadata("qwen2.attention.head_count_kv", GgufValue::U32(KV_HEADS as u32));
+    w.set_metadata("qwen2.attention.key_length", GgufValue::U32(HEAD_DIM as u32));
+    w.set_metadata("qwen2.attention.layer_norm_rms_epsilon", GgufValue::F32(EPS));
+    w.set_metadata("qwen2.rope.freq_base", GgufValue::F32(100_000.0));
+    w.set_metadata("qwen2.context_length", GgufValue::U32(64));
+    write_simple_gpt2_gguf_tokenizer(&mut w);
+    w.add_quantized("token_embd.weight", &[VOCAB, HIDDEN], QuantType::Q6_K, embd_bytes).unwrap();
+    w.add_f32("output_norm.weight", &[HIDDEN], &norm_f32).unwrap();
+    for (l, lw) in layers_s.iter().enumerate() {
+        w.add_f32(format!("blk.{l}.attn_norm.weight"), &[HIDDEN], &lw.attn_norm_f32).unwrap();
+        w.add_quantized(format!("blk.{l}.attn_q.weight"), &[HIDDEN, HIDDEN], QuantType::Q4_K, lw.q_bytes.clone()).unwrap();
+        w.add_quantized(format!("blk.{l}.attn_k.weight"), &[KV_HEADS * HEAD_DIM, HIDDEN], QuantType::Q4_K, lw.k_bytes.clone()).unwrap();
+        w.add_quantized(format!("blk.{l}.attn_v.weight"), &[KV_HEADS * HEAD_DIM, HIDDEN], QuantType::Q4_K, lw.v_bytes.clone()).unwrap();
+        w.add_quantized(format!("blk.{l}.attn_output.weight"), &[HIDDEN, HIDDEN], QuantType::Q4_K, lw.o_bytes.clone()).unwrap();
+        w.add_f32(format!("blk.{l}.ffn_norm.weight"), &[HIDDEN], &lw.ffn_norm_f32).unwrap();
+        w.add_quantized(format!("blk.{l}.ffn_gate.weight"), &[INTER, HIDDEN], QuantType::Q4_K, lw.gate_bytes.clone()).unwrap();
+        w.add_quantized(format!("blk.{l}.ffn_up.weight"), &[INTER, HIDDEN], QuantType::Q4_K, lw.up_bytes.clone()).unwrap();
+        w.add_quantized(format!("blk.{l}.ffn_down.weight"), &[HIDDEN, INTER], QuantType::Q4_K, lw.down_bytes.clone()).unwrap();
+    }
+    w.write_to_file(&path).unwrap();
+
+    let model = Model::load(&path).unwrap();
+    let cfg = model.config.clone();
+    let (mut runner, _, _) = model.into_runner_with_kv_dtype(64, DType::F32).unwrap();
+
+    let t4 = DeviceProfileC {
+        rank: 0,
+        vendor_id: 0x10DE,
+        device_id: 0x1EB8,
+        device_type: 2,
+        vram_bytes: 15 * 1024 * 1024 * 1024,
+        compute_gflops: 3000.0,
+        vram_bandwidth_gbps: 256.0,
+    };
+    let mut t4_1 = t4;
+    t4_1.rank = 1;
+    let devices = [t4, t4_1];
+    let links = [
+        LinkInfo { src_rank: 0, dst_rank: 1, bandwidth_gbps: 10.0, transport: TRANSPORT_HOST_STAGED, loopback: 0, latency_us: 20.0 },
+        LinkInfo { src_rank: 1, dst_rank: 0, bandwidth_gbps: 10.0, transport: TRANSPORT_HOST_STAGED, loopback: 0, latency_us: 20.0 },
+    ];
+    let mut plan = runner.plan_phase(&devices, &links, 1, 16, HostCpuProfile::disabled()).unwrap();
+    plan.tp_plan.active_ranks = vec![0];
+    plan.split_kv_assignments = vec![
+        SplitKvAssignment { rank: 0, role: DeviceRole::TensorParallel, kv_tokens: 6, estimated_local_attn_ms: 0.1, estimated_comm_ms: 0.0, estimated_total_ms: 0.1, kv_memory_bytes: 4096 },
+        SplitKvAssignment { rank: 1, role: DeviceRole::SplitKvReclaimed, kv_tokens: 6, estimated_local_attn_ms: 0.1, estimated_comm_ms: 0.0, estimated_total_ms: 0.1, kv_memory_bytes: 4096 },
+        SplitKvAssignment { rank: HOST_CPU_RANK, role: DeviceRole::CpuInPlace, kv_tokens: 4, estimated_local_attn_ms: 0.1, estimated_comm_ms: 0.0, estimated_total_ms: 0.1, kv_memory_bytes: 2048 },
+    ];
+
+    let coll = Arc::new(Collective::open(2).unwrap());
+    runner.attach_distributed(coll, &plan).unwrap();
+
+    // Prefill 9 tokens (positions 0..8), then run 5 consecutive Decode steps (positions 9..13 => T = 10..14)
+    let mut seq = vec![1u32, 3, 5, 7, 9, 11, 13, 15, 17];
+    let pf_logits = runner.forward_prefill_last(&seq, 0).unwrap();
+    let mut cur_tok = runner.greedy_next_token_id(&pf_logits).unwrap();
+    let one_tok_kv_bytes = (2 * KV_HEADS * HEAD_DIM * 4 * LAYERS) as u64;
+
+    let mut gpu_decode_logits = Vec::new();
+    for pos in 9..14 {
+        seq.push(cur_tok);
+        let (_, _, skv_workers, up_before) = runner.distributed_stats();
+        assert_eq!(skv_workers, 3);
+        let logits = runner.forward_token(cur_tok, pos).unwrap();
+        let (_, _, _, up_after) = runner.distributed_stats();
+        assert_eq!(
+            up_after - up_before,
+            one_tok_kv_bytes,
+            "pos={pos} (T={}): Split-KV upload must be strictly O(1) = {one_tok_kv_bytes} bytes, got {}",
+            pos + 1,
+            up_after - up_before
+        );
+        cur_tok = runner.greedy_next_token_id(&logits).unwrap();
+        gpu_decode_logits.push((pos, logits.to_f32_vec().unwrap()));
+    }
+
+    let ref_layers: Vec<RefLayer<'_>> = layers_s
+        .iter()
+        .map(|lw| RefLayer {
+            attn_norm: &lw.attn_norm_f64,
+            post_attn_norm: None,
+            q_proj: &lw.q_f64,
+            k_proj: &lw.k_f64,
+            v_proj: &lw.v_f64,
+            o_proj: &lw.o_f64,
+            q_bias: None,
+            k_bias: None,
+            v_bias: None,
+            q_norm: None,
+            k_norm: None,
+            ffn_norm: &lw.ffn_norm_f64,
+            post_ffn_norm: None,
+            gate_proj: &lw.gate_f64,
+            up_proj: &lw.up_f64,
+            down_proj: &lw.down_f64,
+        })
+        .collect();
+    let ref_all = ref_transformer_forward_all(&cfg, &embd_f64, &norm_f64, &embd_f64, &ref_layers, &seq);
+    for (pos, got_row) in gpu_decode_logits {
+        let max_diff = got_row
+            .iter()
+            .zip(&ref_all[pos])
+            .map(|(a, b)| (*a as f64 - *b).abs())
+            .fold(0.0f64, f64::max);
+        assert!(max_diff <= 1e-3, "persistent Split-KV decode T={} parity failed: max_diff={max_diff}", pos + 1);
+    }
+
+    let _ = fs::remove_file(&path);
+}
+
+#[test]
+fn zero_vram_leak_f16_kv_and_distributed_runner_drop() {
+    // Test D: Assert zero leaked VRAM tensors after dropping both F16-KV single-GPU
+    // and distributed multi-GPU LlmRunner instances.
+    const INTER_D: usize = 512;
+    let mut path = std::env::temp_dir();
+    path.push("hc4x_test_17b_vram_leak.gguf");
+
+    let (embd_bytes, _) = make_deterministic_q6_k(VOCAB, HIDDEN, 16_100);
+    let (norm_f32, _) = make_deterministic_vec_f32(HIDDEN, 1.0, 0.1, 16_200);
+    let lw = build_synth_layer_quant(16_300);
+    let (g_b, _) = make_deterministic_q4_k(INTER_D, HIDDEN, 16_400);
+    let (u_b, _) = make_deterministic_q4_k(INTER_D, HIDDEN, 16_410);
+    let (d_b, _) = make_deterministic_q4_k(HIDDEN, INTER_D, 16_420);
+
+    let mut w = GgufWriter::new();
+    w.set_metadata("general.architecture", GgufValue::String("qwen2".into()));
+    w.set_metadata("qwen2.vocab_size", GgufValue::U32(VOCAB as u32));
+    w.set_metadata("qwen2.embedding_length", GgufValue::U32(HIDDEN as u32));
+    w.set_metadata("qwen2.feed_forward_length", GgufValue::U32(INTER_D as u32));
+    w.set_metadata("qwen2.block_count", GgufValue::U32(1));
+    w.set_metadata("qwen2.attention.head_count", GgufValue::U32(HEADS as u32));
+    w.set_metadata("qwen2.attention.head_count_kv", GgufValue::U32(KV_HEADS as u32));
+    w.set_metadata("qwen2.attention.key_length", GgufValue::U32(HEAD_DIM as u32));
+    w.set_metadata("qwen2.attention.layer_norm_rms_epsilon", GgufValue::F32(EPS));
+    w.set_metadata("qwen2.rope.freq_base", GgufValue::F32(100_000.0));
+    w.set_metadata("qwen2.context_length", GgufValue::U32(64));
+    write_simple_gpt2_gguf_tokenizer(&mut w);
+    w.add_quantized("token_embd.weight", &[VOCAB, HIDDEN], QuantType::Q6_K, embd_bytes).unwrap();
+    w.add_f32("output_norm.weight", &[HIDDEN], &norm_f32).unwrap();
+    w.add_f32("blk.0.attn_norm.weight", &[HIDDEN], &lw.attn_norm_f32).unwrap();
+    w.add_quantized("blk.0.attn_q.weight", &[HIDDEN, HIDDEN], QuantType::Q4_K, lw.q_bytes).unwrap();
+    w.add_quantized("blk.0.attn_k.weight", &[KV_HEADS * HEAD_DIM, HIDDEN], QuantType::Q4_K, lw.k_bytes).unwrap();
+    w.add_quantized("blk.0.attn_v.weight", &[KV_HEADS * HEAD_DIM, HIDDEN], QuantType::Q4_K, lw.v_bytes).unwrap();
+    w.add_quantized("blk.0.attn_output.weight", &[HIDDEN, HIDDEN], QuantType::Q4_K, lw.o_bytes).unwrap();
+    w.add_f32("blk.0.ffn_norm.weight", &[HIDDEN], &lw.ffn_norm_f32).unwrap();
+    w.add_quantized("blk.0.ffn_gate.weight", &[INTER_D, HIDDEN], QuantType::Q4_K, g_b).unwrap();
+    w.add_quantized("blk.0.ffn_up.weight", &[INTER_D, HIDDEN], QuantType::Q4_K, u_b).unwrap();
+    w.add_quantized("blk.0.ffn_down.weight", &[HIDDEN, INTER_D], QuantType::Q4_K, d_b).unwrap();
+    w.write_to_file(&path).unwrap();
+
+    let engine = Engine::init().unwrap();
+    // Warm up slab pool once
+    {
+        let m = Model::load(&path).unwrap();
+        let (mut r, _, _) = m.into_runner(16).unwrap();
+        let l = r.forward_prefill_last(&[2, 3], 0).unwrap();
+        let _ = r.greedy_next_token_id(&l).unwrap();
+    }
+    engine.synchronize().unwrap();
+    let mem_before = engine.memory_stats().unwrap();
+
+    // 1. Single-GPU F16-KV runner
+    {
+        let m = Model::load(&path).unwrap();
+        let (mut r, _, _) = m.into_runner(16).unwrap();
+        assert_eq!(r.kv_dtype(), DType::F16);
+        let l = r.forward_prefill_last(&[2, 3, 4], 0).unwrap();
+        let t = r.greedy_next_token_id(&l).unwrap();
+        let d = r.forward_token(t, 3).unwrap();
+        let _ = r.greedy_next_token_id(&d).unwrap();
+    }
+
+    // 2. Distributed multi-GPU runner (TP MLP + Persistent Split-KV)
+    {
+        let m = Model::load(&path).unwrap();
+        let (mut r, _, _) = m.into_runner(16).unwrap();
+        let t4 = DeviceProfileC {
+            rank: 0,
+            vendor_id: 0x10DE,
+            device_id: 0x1EB8,
+            device_type: 2,
+            vram_bytes: 15 * 1024 * 1024 * 1024,
+            compute_gflops: 3000.0,
+            vram_bandwidth_gbps: 256.0,
+        };
+        let mut t4_1 = t4;
+        t4_1.rank = 1;
+        let devices = [t4, t4_1];
+        let links = [
+            LinkInfo { src_rank: 0, dst_rank: 1, bandwidth_gbps: 10.0, transport: TRANSPORT_HOST_STAGED, loopback: 0, latency_us: 20.0 },
+            LinkInfo { src_rank: 1, dst_rank: 0, bandwidth_gbps: 10.0, transport: TRANSPORT_HOST_STAGED, loopback: 0, latency_us: 20.0 },
+        ];
+        let mut plan = r.plan_phase(&devices, &links, 8, 16, HostCpuProfile::disabled()).unwrap();
+        plan.tp_plan.active_ranks = vec![0, 1];
+        plan.tp_plan.allocations = vec![
+            ShardAllocation { rank: 0, units: 256, share_ratio: 0.5, estimated_compute_ms: 0.1, estimated_memory_bytes: 0, excluded_as_straggler: false, vram_units: 256, host_stream_units: 0, disk_stream_units: 0, cpu_in_place_units: 0 },
+            ShardAllocation { rank: 1, units: 256, share_ratio: 0.5, estimated_compute_ms: 0.1, estimated_memory_bytes: 0, excluded_as_straggler: false, vram_units: 256, host_stream_units: 0, disk_stream_units: 0, cpu_in_place_units: 0 },
+        ];
+        plan.split_kv_assignments = vec![
+            SplitKvAssignment { rank: 0, role: DeviceRole::TensorParallel, kv_tokens: 8, estimated_local_attn_ms: 0.1, estimated_comm_ms: 0.0, estimated_total_ms: 0.1, kv_memory_bytes: 4096 },
+            SplitKvAssignment { rank: 1, role: DeviceRole::SplitKvReclaimed, kv_tokens: 8, estimated_local_attn_ms: 0.1, estimated_comm_ms: 0.0, estimated_total_ms: 0.1, kv_memory_bytes: 4096 },
+        ];
+        let coll = Arc::new(Collective::open(2).unwrap());
+        r.attach_distributed(coll, &plan).unwrap();
+        let l = r.forward_prefill_last(&[2, 3, 4], 0).unwrap();
+        let t = r.greedy_next_token_id(&l).unwrap();
+        let d = r.forward_token(t, 3).unwrap();
+        let _ = r.greedy_next_token_id(&d).unwrap();
+    }
+
+    engine.synchronize().unwrap();
+    let mem_after = engine.memory_stats().unwrap();
+    assert_eq!(mem_after.tensors_device, mem_before.tensors_device, "leaked device tensors after runner drop");
+    assert_eq!(mem_after.vram_used, mem_before.vram_used, "leaked VRAM bytes after runner drop");
+
+    let _ = fs::remove_file(&path);
+}
+

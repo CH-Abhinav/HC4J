@@ -4,7 +4,7 @@ struct SplitKvParams {
     head_dim: u32,
     local_tokens: u32,
     scale_bits: u32,
-    _p0: u32,
+    cache_stride_tokens: u32,
     _p1: u32,
     _p2: u32,
 }
@@ -16,6 +16,7 @@ struct SplitKvParams {
 @group(0) @binding(4) var<storage, read_write> out_stats: array<f32>;
 @group(0) @binding(5) var<uniform> params: SplitKvParams;
 
+var<workgroup> sq: array<f32, 256>;
 var<workgroup> sm: array<f32, 256>;
 var<workgroup> sl: array<f32, 256>;
 var<workgroup> weights: array<f32, 256>;
@@ -47,121 +48,105 @@ fn main(
         return;
     }
 
+    let stride_tokens = select(params.local_tokens, params.cache_stride_tokens, params.cache_stride_tokens != 0u);
     let group_size = params.num_heads / params.num_kv_heads;
     let kv_h = h / group_size;
     let scale = bitcast<f32>(params.scale_bits);
+    let q_base = h * params.head_dim;
 
-    // ─── Pass 1: Online Max & Sum-Exp Reduction ─────────────────────────────
-    var m_local: f32 = -3.4028235e38;
-    var l_local: f32 = 0.0;
-
-    let num_tiles = (params.local_tokens + 255u) >> 8u;
-    for (var tile: u32 = 0u; tile < num_tiles; tile = tile + 1u) {
-        let t = tile * 256u + tid;
-        let valid = t < params.local_tokens;
-        let t_safe = select(0u, t, valid);
-
-        let q_offset = h * params.head_dim;
-        let k_offset = (kv_h * params.local_tokens + t_safe) * params.head_dim;
-
-        var dot: f32 = 0.0;
-        for (var d: u32 = 0u; d < params.head_dim; d = d + 1u) {
-            dot = fma(q[q_offset + d], k_cache[k_offset + d], dot);
-        }
-
-        if (valid) {
-            let score = dot * scale;
-            let m_next = max(m_local, score);
-            l_local = l_local * exp(m_local - m_next) + exp(score - m_next);
-            m_local = m_next;
-        }
+    if (params.head_dim <= 256u && tid < params.head_dim) {
+        sq[tid] = q[q_base + tid];
     }
-
-    sm[tid] = m_local;
-    sl[tid] = l_local;
     workgroupBarrier();
 
-    for (var stride: u32 = 128u; stride > 0u; stride = stride >> 1u) {
-        if (tid < stride) {
-            let m_a = sm[tid];
-            let l_a = sl[tid];
-            let m_b = sm[tid + stride];
-            let l_b = sl[tid + stride];
-            let m_max = max(m_a, m_b);
-            sl[tid] = l_a * exp(m_a - m_max) + l_b * exp(m_b - m_max);
-            sm[tid] = m_max;
+    // Single-pass online softmax (FlashDecoding): reads k_cache once and emits (out_o, [m_h, l_h]).
+    var m_running: f32 = -3.4028235e38;
+    var l_running: f32 = 0.0;
+    var acc_v: f32 = 0.0;
+    let kv_head_base = kv_h * stride_tokens * params.head_dim;
+
+    for (var t0: u32 = 0u; t0 < params.local_tokens; t0 = t0 + 256u) {
+        let t = t0 + tid;
+        var score: f32 = -3.4028235e38;
+        if (t < params.local_tokens) {
+            let k_off = kv_head_base + t * params.head_dim;
+            var dot_val: f32 = 0.0;
+            if (params.head_dim <= 256u) {
+                for (var d: u32 = 0u; d < params.head_dim; d = d + 1u) {
+                    dot_val = fma(sq[d], k_cache[k_off + d], dot_val);
+                }
+            } else {
+                for (var d: u32 = 0u; d < params.head_dim; d = d + 1u) {
+                    dot_val = fma(q[q_base + d], k_cache[k_off + d], dot_val);
+                }
+            }
+            score = dot_val * scale;
+        }
+
+        weights[tid] = score;
+        sm[tid] = score;
+        workgroupBarrier();
+
+        for (var stride: u32 = 128u; stride > 0u; stride = stride >> 1u) {
+            if (tid < stride) {
+                sm[tid] = max(sm[tid], sm[tid + stride]);
+            }
+            workgroupBarrier();
+        }
+        let m_tile = sm[0];
+        let m_new = select(m_tile, max(m_running, m_tile), t0 > 0u);
+        let alpha = select(0.0, exp(m_running - m_new), t0 > 0u);
+
+        let w = select(0.0, exp(weights[tid] - m_new), t < params.local_tokens);
+        weights[tid] = w;
+        sl[tid] = w;
+        workgroupBarrier();
+
+        for (var stride: u32 = 128u; stride > 0u; stride = stride >> 1u) {
+            if (tid < stride) {
+                sl[tid] = sl[tid] + sl[tid + stride];
+            }
+            workgroupBarrier();
+        }
+        let l_tile = sl[0];
+        l_running = l_running * alpha + l_tile;
+        m_running = m_new;
+
+        let tile_len = min(256u, params.local_tokens - t0);
+        if (params.head_dim <= 256u) {
+            acc_v = acc_v * alpha;
+            if (tid < params.head_dim) {
+                let v_col_base = kv_head_base + t0 * params.head_dim + tid;
+                for (var j: u32 = 0u; j < tile_len; j = j + 1u) {
+                    acc_v = fma(weights[j], v_cache[v_col_base + j * params.head_dim], acc_v);
+                }
+            }
+        } else {
+            for (var d: u32 = tid; d < params.head_dim; d = d + 256u) {
+                var acc = select(0.0, out_o[q_base + d] * alpha, t0 > 0u);
+                let v_col_base = kv_head_base + t0 * params.head_dim + d;
+                for (var j: u32 = 0u; j < tile_len; j = j + 1u) {
+                    acc = fma(weights[j], v_cache[v_col_base + j * params.head_dim], acc);
+                }
+                out_o[q_base + d] = acc;
+            }
         }
         workgroupBarrier();
     }
 
     if (tid == 0u) {
-        out_stats[2u * h] = sm[0];
-        out_stats[2u * h + 1u] = sl[0];
-    }
-    workgroupBarrier();
-
-    let m_h = sm[0];
-    let l_h = sl[0];
-
-    // ─── Pass 2: Tiled Weight-Value Accumulation ────────────────────────────
-    let num_kv_tiles = (params.local_tokens + 255u) >> 8u;
-
-    for (var tile: u32 = 0u; tile < num_kv_tiles; tile = tile + 1u) {
-        let t0 = tile * 256u;
-        let t_curr = t0 + tid;
-        let valid = t_curr < params.local_tokens;
-        let t_safe = select(0u, t_curr, valid);
-
-        let q_offset = h * params.head_dim;
-        let k_offset = (kv_h * params.local_tokens + t_safe) * params.head_dim;
-
-        var dot: f32 = 0.0;
-        for (var di: u32 = 0u; di < params.head_dim; di = di + 1u) {
-            dot = fma(q[q_offset + di], k_cache[k_offset + di], dot);
-        }
-
-        if (valid) {
-            let score = dot * scale;
-            weights[tid] = exp(score - m_h);
-        } else {
-            weights[tid] = 0.0;
-        }
-
-        workgroupBarrier();
-
-        let tile_len = min(256u, params.local_tokens - t0);
-        let num_d_tiles = (params.head_dim + 255u) >> 8u;
-        for (var d_tile: u32 = 0u; d_tile < num_d_tiles; d_tile = d_tile + 1u) {
-            let d = d_tile * 256u + tid;
-            let d_valid = d < params.head_dim;
-            let d_safe = select(0u, d, d_valid);
-            let v_base = (kv_h * params.local_tokens + t0) * params.head_dim + d_safe;
-
-            var sum_v: f32 = 0.0;
-            for (var j: u32 = 0u; j < tile_len; j = j + 1u) {
-                sum_v = fma(weights[j], v_cache[v_base + j * params.head_dim], sum_v);
-            }
-
-            if (d_valid) {
-                let out_idx = h * params.head_dim + d;
-                if (tile == 0u) {
-                    out_o[out_idx] = sum_v;
-                } else {
-                    out_o[out_idx] = out_o[out_idx] + sum_v;
-                }
-            }
-        }
-
-        workgroupBarrier();
+        out_stats[2u * h] = m_running;
+        out_stats[2u * h + 1u] = l_running;
     }
 
-    // Final normalization
-    let num_d_tiles = (params.head_dim + 255u) >> 8u;
-    for (var d_tile: u32 = 0u; d_tile < num_d_tiles; d_tile = d_tile + 1u) {
-        let d = d_tile * 256u + tid;
-        if (d < params.head_dim) {
-            let out_idx = h * params.head_dim + d;
-            out_o[out_idx] = out_o[out_idx] / max(l_h, 1e-30);
+    let inv_l = 1.0 / max(l_running, 1e-30);
+    if (params.head_dim <= 256u) {
+        if (tid < params.head_dim) {
+            out_o[q_base + tid] = acc_v * inv_l;
+        }
+    } else {
+        for (var d: u32 = tid; d < params.head_dim; d = d + 256u) {
+            out_o[q_base + d] = out_o[q_base + d] * inv_l;
         }
     }
 }

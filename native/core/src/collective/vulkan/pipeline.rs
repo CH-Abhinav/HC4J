@@ -12,6 +12,14 @@ use crate::engine::error::{Hc4jError, Hc4jResult};
 pub(crate) const REDUCE_SHADER_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/collective_reduce.spv"));
 /// SPIR-V bytecode generated from `elem_mul.wgsl` at build time.
 pub(crate) const ELEM_MUL_SHADER_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/collective_elem_mul.spv"));
+/// SPIR-V bytecode generated from `kv_append.wgsl` at build time.
+pub(crate) const KV_APPEND_SHADER_SPV: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/collective_kv_append.spv"));
+/// SPIR-V bytecode generated from `gated_act_mul.wgsl` at build time.
+pub(crate) const GATED_ACT_MUL_SHADER_SPV: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/collective_gated_act_mul.spv"));
+/// SPIR-V bytecode generated from `linear_trans_b.wgsl` at build time.
+pub(crate) const LINEAR_TRANS_B_SHADER_SPV: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/collective_linear_trans_b.spv"));
 
 pub(crate) const WG_SIZE: u32 = 256;
 
@@ -1173,6 +1181,7 @@ impl SplitKvPipeline {
         num_kv_heads: u32,
         head_dim: u32,
         local_tokens: u32,
+        cache_stride_tokens: u32,
         scale: f32,
     ) -> Hc4jResult<()> {
         if num_heads == 0 || num_kv_heads == 0 || head_dim == 0 {
@@ -1195,7 +1204,7 @@ impl SplitKvPipeline {
             head_dim,
             local_tokens,
             scale.to_bits(),
-            0,
+            cache_stride_tokens,
             0,
             0,
         ];
@@ -1542,11 +1551,252 @@ impl ElemMulPipeline {
     }
 }
 
+pub(crate) struct SimpleStorageUniformPipeline {
+    pub pipeline: vk::Pipeline,
+    pub layout: vk::PipelineLayout,
+    pub desc_set_layout: vk::DescriptorSetLayout,
+    pub desc_pool: vk::DescriptorPool,
+    pub desc_set: vk::DescriptorSet,
+    pub shader_module: vk::ShaderModule,
+    pub uniform_buf: BufMem,
+    pub uniform_bytes: u64,
+    pub num_storage: u32,
+}
+
+impl SimpleStorageUniformPipeline {
+    pub fn new(node: &GpuNode, spv_bytes: &[u8], num_storage: u32, uniform_bytes: u64) -> Hc4jResult<Self> {
+        let mut cursor = std::io::Cursor::new(spv_bytes);
+        let code = ash::util::read_spv(&mut cursor)
+            .map_err(|e| Hc4jError::Device(format!("failed to parse collective SPIR-V bytecode: {e}")))?;
+
+        let module_ci = vk::ShaderModuleCreateInfo::default().code(&code);
+        let shader_module = unsafe { node.device.create_shader_module(&module_ci, None) }
+            .map_err(|e| Hc4jError::Device(format!("create_shader_module failed: {e}")))?;
+
+        let mut bindings = Vec::with_capacity(num_storage as usize + 1);
+        for b in 0..num_storage {
+            bindings.push(
+                vk::DescriptorSetLayoutBinding::default()
+                    .binding(b)
+                    .descriptor_type(vk::DescriptorType::STORAGE_BUFFER)
+                    .descriptor_count(1)
+                    .stage_flags(vk::ShaderStageFlags::COMPUTE),
+            );
+        }
+        bindings.push(
+            vk::DescriptorSetLayoutBinding::default()
+                .binding(num_storage)
+                .descriptor_type(vk::DescriptorType::UNIFORM_BUFFER)
+                .descriptor_count(1)
+                .stage_flags(vk::ShaderStageFlags::COMPUTE),
+        );
+
+        let dsl_ci = vk::DescriptorSetLayoutCreateInfo::default().bindings(&bindings);
+        let desc_set_layout = unsafe { node.device.create_descriptor_set_layout(&dsl_ci, None) }
+            .map_err(|e| {
+                unsafe { node.device.destroy_shader_module(shader_module, None) };
+                Hc4jError::Device(format!("create_descriptor_set_layout failed: {e}"))
+            })?;
+
+        let layout_ci = vk::PipelineLayoutCreateInfo::default()
+            .set_layouts(std::slice::from_ref(&desc_set_layout));
+        let layout = unsafe { node.device.create_pipeline_layout(&layout_ci, None) }
+            .map_err(|e| {
+                unsafe {
+                    node.device.destroy_descriptor_set_layout(desc_set_layout, None);
+                    node.device.destroy_shader_module(shader_module, None);
+                }
+                Hc4jError::Device(format!("create_pipeline_layout failed: {e}"))
+            })?;
+
+        let stage = vk::PipelineShaderStageCreateInfo::default()
+            .stage(vk::ShaderStageFlags::COMPUTE)
+            .module(shader_module)
+            .name(c"main");
+        let pipe_ci = vk::ComputePipelineCreateInfo::default().stage(stage).layout(layout);
+        let pipeline = unsafe {
+            node.device.create_compute_pipelines(vk::PipelineCache::null(), &[pipe_ci], None)
+        }
+        .map_err(|e| {
+            unsafe {
+                node.device.destroy_pipeline_layout(layout, None);
+                node.device.destroy_descriptor_set_layout(desc_set_layout, None);
+                node.device.destroy_shader_module(shader_module, None);
+            }
+            Hc4jError::Device(format!("create_compute_pipelines failed: {e:?}"))
+        })?[0];
+
+        let pool_sizes = [
+            vk::DescriptorPoolSize {
+                ty: vk::DescriptorType::STORAGE_BUFFER,
+                descriptor_count: num_storage,
+            },
+            vk::DescriptorPoolSize {
+                ty: vk::DescriptorType::UNIFORM_BUFFER,
+                descriptor_count: 1,
+            },
+        ];
+        let pool_ci = vk::DescriptorPoolCreateInfo::default().max_sets(1).pool_sizes(&pool_sizes);
+        let desc_pool = unsafe { node.device.create_descriptor_pool(&pool_ci, None) }
+            .map_err(|e| {
+                unsafe {
+                    node.device.destroy_pipeline(pipeline, None);
+                    node.device.destroy_pipeline_layout(layout, None);
+                    node.device.destroy_descriptor_set_layout(desc_set_layout, None);
+                    node.device.destroy_shader_module(shader_module, None);
+                }
+                Hc4jError::Device(format!("create_descriptor_pool failed: {e}"))
+            })?;
+
+        let alloc_info = vk::DescriptorSetAllocateInfo::default()
+            .descriptor_pool(desc_pool)
+            .set_layouts(std::slice::from_ref(&desc_set_layout));
+        let desc_set = unsafe { node.device.allocate_descriptor_sets(&alloc_info) }
+            .map_err(|e| {
+                unsafe {
+                    node.device.destroy_descriptor_pool(desc_pool, None);
+                    node.device.destroy_pipeline(pipeline, None);
+                    node.device.destroy_pipeline_layout(layout, None);
+                    node.device.destroy_descriptor_set_layout(desc_set_layout, None);
+                    node.device.destroy_shader_module(shader_module, None);
+                }
+                Hc4jError::Device(format!("allocate_descriptor_sets failed: {e}"))
+            })?[0];
+
+        let uniform_buf = alloc_staging(
+            node,
+            uniform_bytes,
+            vk::BufferUsageFlags::UNIFORM_BUFFER | vk::BufferUsageFlags::TRANSFER_DST,
+        )?;
+
+        Ok(Self {
+            pipeline,
+            layout,
+            desc_set_layout,
+            desc_pool,
+            desc_set,
+            shader_module,
+            uniform_buf,
+            uniform_bytes,
+            num_storage,
+        })
+    }
+
+    pub fn dispatch(
+        &self,
+        node: &GpuNode,
+        storage_bufs: &[vk::Buffer],
+        uniform_u32s: &[u32],
+        gx: u32,
+        gy: u32,
+        gz: u32,
+    ) -> Hc4jResult<()> {
+        debug_assert_eq!(storage_bufs.len(), self.num_storage as usize);
+        debug_assert_eq!(std::mem::size_of_val(uniform_u32s) as u64, self.uniform_bytes);
+
+        unsafe {
+            let ptr = node
+                .device
+                .map_memory(self.uniform_buf.memory, 0, self.uniform_bytes, vk::MemoryMapFlags::empty())
+                .map_err(|e| Hc4jError::Device(format!("map uniform_buf failed: {e}")))? as *mut u32;
+            std::ptr::copy_nonoverlapping(uniform_u32s.as_ptr(), ptr, uniform_u32s.len());
+            node.device.unmap_memory(self.uniform_buf.memory);
+        }
+
+        let mut buf_infos = Vec::with_capacity(storage_bufs.len() + 1);
+        for &b in storage_bufs {
+            buf_infos.push(vk::DescriptorBufferInfo {
+                buffer: b,
+                offset: 0,
+                range: vk::WHOLE_SIZE,
+            });
+        }
+        buf_infos.push(vk::DescriptorBufferInfo {
+            buffer: self.uniform_buf.buffer,
+            offset: 0,
+            range: self.uniform_bytes,
+        });
+
+        let mut writes = Vec::with_capacity(buf_infos.len());
+        for (idx, info) in buf_infos.iter().enumerate() {
+            let ty = if idx < storage_bufs.len() {
+                vk::DescriptorType::STORAGE_BUFFER
+            } else {
+                vk::DescriptorType::UNIFORM_BUFFER
+            };
+            writes.push(
+                vk::WriteDescriptorSet::default()
+                    .dst_set(self.desc_set)
+                    .dst_binding(idx as u32)
+                    .descriptor_type(ty)
+                    .buffer_info(std::slice::from_ref(info)),
+            );
+        }
+
+        unsafe {
+            node.device.update_descriptor_sets(&writes, &[]);
+        }
+
+        one_shot_submit(node, |cb| unsafe {
+            let mem_barrier = vk::MemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::TRANSFER_WRITE | vk::AccessFlags::SHADER_WRITE)
+                .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::SHADER_WRITE);
+            node.device.cmd_pipeline_barrier(
+                cb,
+                vk::PipelineStageFlags::TRANSFER | vk::PipelineStageFlags::COMPUTE_SHADER,
+                vk::PipelineStageFlags::COMPUTE_SHADER,
+                vk::DependencyFlags::empty(),
+                &[mem_barrier],
+                &[],
+                &[],
+            );
+
+            node.device.cmd_bind_pipeline(cb, vk::PipelineBindPoint::COMPUTE, self.pipeline);
+            node.device.cmd_bind_descriptor_sets(
+                cb,
+                vk::PipelineBindPoint::COMPUTE,
+                self.layout,
+                0,
+                &[self.desc_set],
+                &[],
+            );
+            node.device.cmd_dispatch(cb, gx, gy, gz);
+
+            let mem_barrier_after = vk::MemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::SHADER_WRITE)
+                .dst_access_mask(vk::AccessFlags::SHADER_READ | vk::AccessFlags::TRANSFER_READ);
+            node.device.cmd_pipeline_barrier(
+                cb,
+                vk::PipelineStageFlags::COMPUTE_SHADER,
+                vk::PipelineStageFlags::COMPUTE_SHADER | vk::PipelineStageFlags::TRANSFER,
+                vk::DependencyFlags::empty(),
+                &[mem_barrier_after],
+                &[],
+                &[],
+            );
+        })
+    }
+
+    pub fn destroy(&mut self, node: &GpuNode) {
+        destroy_buf(node, &self.uniform_buf);
+        unsafe {
+            node.device.destroy_descriptor_pool(self.desc_pool, None);
+            node.device.destroy_pipeline(self.pipeline, None);
+            node.device.destroy_pipeline_layout(self.layout, None);
+            node.device.destroy_descriptor_set_layout(self.desc_set_layout, None);
+            node.device.destroy_shader_module(self.shader_module, None);
+        }
+    }
+}
+
 pub(crate) struct RankComputePipelines {
     pub reduce: ReducePipeline,
     pub gemm: GemmPipeline,
     pub split_kv: SplitKvPipeline,
     pub elem_mul: ElemMulPipeline,
+    pub kv_append: SimpleStorageUniformPipeline,
+    pub gated_act_mul: SimpleStorageUniformPipeline,
+    pub linear_trans_b: SimpleStorageUniformPipeline,
 }
 
 impl RankComputePipelines {
@@ -1556,10 +1806,16 @@ impl RankComputePipelines {
             gemm: GemmPipeline::new(node)?,
             split_kv: SplitKvPipeline::new(node)?,
             elem_mul: ElemMulPipeline::new(node)?,
+            kv_append: SimpleStorageUniformPipeline::new(node, KV_APPEND_SHADER_SPV, 2, 32)?,
+            gated_act_mul: SimpleStorageUniformPipeline::new(node, GATED_ACT_MUL_SHADER_SPV, 3, 16)?,
+            linear_trans_b: SimpleStorageUniformPipeline::new(node, LINEAR_TRANS_B_SHADER_SPV, 3, 16)?,
         })
     }
 
     pub fn destroy(&mut self, node: &GpuNode) {
+        self.linear_trans_b.destroy(node);
+        self.gated_act_mul.destroy(node);
+        self.kv_append.destroy(node);
         self.elem_mul.destroy(node);
         self.split_kv.destroy(node);
         self.gemm.destroy(node);

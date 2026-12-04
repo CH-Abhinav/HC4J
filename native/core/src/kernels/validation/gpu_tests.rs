@@ -2876,4 +2876,102 @@ fn quantized_large_gemv_and_tiled64_prefill_parity() {
     }
 }
 
+#[test]
+fn kv_cache_f16_append_and_fused_gqa_decode_parity() {
+    use crate::{DType, Nn, Tensor};
+    let Some(_gpu) = gpu() else { return };
+
+    for &head_dim in &[64usize, 288usize] {
+        let num_heads = 4usize;
+        let num_kv_heads = 2usize;
+        let max_seq_len = 16usize;
+        let prefill_len = 5usize;
+        let total_len = prefill_len + 1;
+        let scale = 1.0f32 / (head_dim as f32).sqrt();
+
+        let k_cache_f32 = Tensor::zeros(&[num_kv_heads, max_seq_len, head_dim], DType::F32).unwrap();
+        let v_cache_f32 = Tensor::zeros(&[num_kv_heads, max_seq_len, head_dim], DType::F32).unwrap();
+        let k_cache_f16 = Tensor::zeros(&[num_kv_heads, max_seq_len, head_dim], DType::F16).unwrap();
+        let v_cache_f16 = Tensor::zeros(&[num_kv_heads, max_seq_len, head_dim], DType::F16).unwrap();
+
+        let f32_kv_bytes = crate::memory::manager().unwrap().size_of(k_cache_f32.id()).unwrap()
+            + crate::memory::manager().unwrap().size_of(v_cache_f32.id()).unwrap();
+        let f16_kv_bytes = crate::memory::manager().unwrap().size_of(k_cache_f16.id()).unwrap()
+            + crate::memory::manager().unwrap().size_of(v_cache_f16.id()).unwrap();
+        assert_eq!(f16_kv_bytes * 2, f32_kv_bytes, "F16 KV cache must use exactly 50% VRAM of F32");
+
+        let k_all: Vec<f32> = (0..total_len * num_kv_heads * head_dim)
+            .map(|i| (((i * 13 + 5) % 89) as f32 - 44.0) * 0.04)
+            .collect();
+        let v_all: Vec<f32> = (0..total_len * num_kv_heads * head_dim)
+            .map(|i| (((i * 7 + 11) % 79) as f32 - 39.0) * 0.04)
+            .collect();
+
+        let k_pre = Tensor::from_f32(&k_all[..prefill_len * num_kv_heads * head_dim], &[prefill_len, num_kv_heads, head_dim]).unwrap();
+        let v_pre = Tensor::from_f32(&v_all[..prefill_len * num_kv_heads * head_dim], &[prefill_len, num_kv_heads, head_dim]).unwrap();
+        let k_one = Tensor::from_f32(&k_all[prefill_len * num_kv_heads * head_dim..], &[1, num_kv_heads, head_dim]).unwrap();
+        let v_one = Tensor::from_f32(&v_all[prefill_len * num_kv_heads * head_dim..], &[1, num_kv_heads, head_dim]).unwrap();
+
+        Nn::kv_cache_append_f16(&k_cache_f16, &k_pre, 0).unwrap();
+        Nn::kv_cache_append_f16(&v_cache_f16, &v_pre, 0).unwrap();
+        Nn::kv_cache_append_f16(&k_cache_f16, &k_one, prefill_len as u32).unwrap();
+        Nn::kv_cache_append_f16(&v_cache_f16, &v_one, prefill_len as u32).unwrap();
+
+        // Check unpack slice parity
+        let k_unpacked = Nn::kv_cache_unpack_f16(&k_cache_f16, 0, total_len as u32).unwrap();
+        assert_eq!(k_unpacked.shape(), &[num_kv_heads, total_len, head_dim]);
+        let k_unpacked_vec = k_unpacked.to_f32_vec().unwrap();
+        for h in 0..num_kv_heads {
+            for t in 0..total_len {
+                for d in 0..head_dim {
+                    let exp = k_all[(t * num_kv_heads + h) * head_dim + d];
+                    let got = k_unpacked_vec[(h * total_len + t) * head_dim + d];
+                    assert!((got - exp).abs() <= 2e-3, "unpack_f16 mismatch d={head_dim} h={h} t={t} d={d}: got={got} exp={exp}");
+                }
+            }
+        }
+
+        let q_vec: Vec<f32> = (0..num_heads * head_dim)
+            .map(|i| (((i * 19 + 3) % 61) as f32 - 30.0) * 0.05)
+            .collect();
+        let q = Tensor::from_f32(&q_vec, &[1, num_heads, head_dim]).unwrap();
+        let out_f16 = Nn::fused_gqa_decode_attn_f16_kv(&q, &k_cache_f16, &v_cache_f16, total_len as u32, scale).unwrap();
+        let got_out = out_f16.to_f32_vec().unwrap();
+
+        let group = num_heads / num_kv_heads;
+        let mut max_err = 0.0f64;
+        for h in 0..num_heads {
+            let kv_h = h / group;
+            let mut scores = Vec::with_capacity(total_len);
+            let mut m = f64::NEG_INFINITY;
+            for t in 0..total_len {
+                let mut dot = 0.0f64;
+                for d in 0..head_dim {
+                    let qv = q_vec[h * head_dim + d] as f64;
+                    let kv = k_all[(t * num_kv_heads + kv_h) * head_dim + d] as f64;
+                    dot += qv * kv;
+                }
+                let s = dot * (scale as f64);
+                m = m.max(s);
+                scores.push(s);
+            }
+            let exps: Vec<f64> = scores.iter().map(|&s| (s - m).exp()).collect();
+            let sum_e: f64 = exps.iter().sum();
+            for d in 0..head_dim {
+                let mut ref_d = 0.0f64;
+                for t in 0..total_len {
+                    let vv = v_all[(t * num_kv_heads + kv_h) * head_dim + d] as f64;
+                    ref_d += (exps[t] / sum_e) * vv;
+                }
+                max_err = max_err.max((got_out[h * head_dim + d] as f64 - ref_d).abs());
+            }
+        }
+        assert!(
+            max_err <= 5e-3,
+            "head_dim={head_dim} F16 KV decode parity failed: max_err={max_err}"
+        );
+    }
+}
+
+
 

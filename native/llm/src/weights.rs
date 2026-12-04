@@ -8,12 +8,14 @@ use hc4rs::{DType, GgufFile, Hc4jError, Hc4jResult, Linalg, Nn, QuantizedTensor,
 use crate::config::{ModelArch, ModelConfig};
 use crate::safetensors::SafetensorsReader;
 
-/// Weight matrix stored natively in GPU memory as `F32`, packed `F16`, or GGML `QuantizedTensor`.
+/// Weight matrix stored natively in GPU memory as `F32`, packed `F16`, GGML `QuantizedTensor`,
+/// or offloaded onto distributed Tensor-Parallel rank buffers (`ShardedOffload`).
 #[derive(Debug, Clone)]
 pub enum WeightMatrix {
     F32(Tensor),
     F16(Tensor),
     Quant(QuantizedTensor),
+    ShardedOffload { shape: Vec<usize> },
 }
 
 impl WeightMatrix {
@@ -22,6 +24,7 @@ impl WeightMatrix {
         match self {
             Self::F32(t) | Self::F16(t) => t.shape(),
             Self::Quant(q) => q.shape(),
+            Self::ShardedOffload { shape } => shape,
         }
     }
 
@@ -36,6 +39,9 @@ impl WeightMatrix {
                     None => Ok(y),
                 }
             }
+            Self::ShardedOffload { .. } => Err(Hc4jError::InvalidParam(
+                "weight matrix is sharded across distributed Tensor-Parallel ranks",
+            )),
         }
     }
 
@@ -44,23 +50,44 @@ impl WeightMatrix {
         match self {
             Self::F32(w) | Self::F16(w) => Nn::embedding(w, token_ids),
             Self::Quant(q) => Nn::embedding_quantized(q, token_ids),
+            Self::ShardedOffload { .. } => Err(Hc4jError::InvalidParam(
+                "embedding weight is offloaded across distributed ranks",
+            )),
         }
     }
 
-    /// Approximate VRAM footprint in bytes.
+    /// Approximate VRAM footprint in bytes on rank-0 single-GPU engine.
     pub fn byte_size(&self) -> u64 {
         match self {
             Self::F32(t) => (t.numel() as u64) * 4,
             Self::F16(t) => (t.numel() as u64) * 2,
             Self::Quant(q) => q.byte_size(),
+            Self::ShardedOffload { .. } => 0,
         }
     }
 
-    /// Returns `F16` tensor if stored as `F16`, or `F32` tensor if stored as `F32` (`None` if quantized).
+    /// Returns `F16` tensor if stored as `F16`, or `F32` tensor if stored as `F32` (`None` if quantized/offloaded).
     pub fn as_tensor(&self) -> Option<&Tensor> {
         match self {
             Self::F32(t) | Self::F16(t) => Some(t),
-            Self::Quant(_) => None,
+            Self::Quant(_) | Self::ShardedOffload { .. } => None,
+        }
+    }
+
+    /// Returns (`raw_bytes`, `weight_format_code`, `block_size_elems`, `block_bytes`).
+    /// Format codes match `collective/vulkan/linear_trans_b.wgsl`:
+    /// `0=F32, 1=F16, 2=Q4_0, 3=Q8_0, 4=Q4_K, 5=Q6_K`.
+    pub fn raw_bytes_and_spec(&self) -> Hc4jResult<(Vec<u8>, u32, usize, usize)> {
+        match self {
+            Self::F32(t) => Ok((t.raw_bytes()?, 0, 1, 4)),
+            Self::F16(t) => Ok((t.raw_bytes()?, 1, 2, 4)),
+            Self::Quant(q) => {
+                let qt = q.quant_type();
+                Ok((q.raw_bytes()?, (qt as u32) + 2, qt.block_size(), qt.block_bytes()))
+            }
+            Self::ShardedOffload { .. } => Err(Hc4jError::InvalidParam(
+                "cannot extract bytes from already-offloaded weight matrix",
+            )),
         }
     }
 }
@@ -85,6 +112,19 @@ pub struct LayerWeights {
     pub gate_proj: WeightMatrix,
     pub up_proj: WeightMatrix,
     pub down_proj: WeightMatrix,
+}
+
+impl LayerWeights {
+    /// Replaces single-GPU `gate_proj`, `up_proj`, and `down_proj` weights with
+    /// lightweight shape placeholders once they have been sharded onto TP rank buffers.
+    pub fn release_mlp_single_gpu(&mut self) {
+        let g_shape = self.gate_proj.shape().to_vec();
+        let u_shape = self.up_proj.shape().to_vec();
+        let d_shape = self.down_proj.shape().to_vec();
+        self.gate_proj = WeightMatrix::ShardedOffload { shape: g_shape };
+        self.up_proj = WeightMatrix::ShardedOffload { shape: u_shape };
+        self.down_proj = WeightMatrix::ShardedOffload { shape: d_shape };
+    }
 }
 
 /// Complete GPU-resident decoder model weights.

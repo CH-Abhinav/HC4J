@@ -4,7 +4,9 @@ use std::time::Instant;
 
 use crate::engine::error::{Hc4jError, Hc4jResult};
 
-use super::backend::{is_peer_class, CollectiveBackend, DeviceProfileC, LinkInfo, Transport};
+use super::backend::{
+    is_peer_class, linear_trans_b_weight_bytes, fold_groups_2d, CollectiveBackend, DeviceProfileC, LinkInfo, Transport,
+};
 use super::planner::{chunk_range, detect_islands, solve_optimal_ring, IslandInfo};
 
 /// Elements each invocation of the reduction kernel handles.
@@ -31,6 +33,9 @@ pub struct Node {
     pub(crate) gemm_bias_act: wgpu::ComputePipeline,
     pub(crate) split_kv_attn: wgpu::ComputePipeline,
     pub(crate) elem_mul: wgpu::ComputePipeline,
+    pub(crate) kv_append: wgpu::ComputePipeline,
+    pub(crate) gated_act_mul: wgpu::ComputePipeline,
+    pub(crate) linear_trans_b: wgpu::ComputePipeline,
     pub(crate) dummy_bias: wgpu::Buffer,
     max_workgroups: u32,
 }
@@ -152,6 +157,27 @@ impl Node {
             cache: None,
         });
 
+        let make_pipeline = |label: &str, wgsl: &str| {
+            let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some(label),
+                source: wgpu::ShaderSource::Wgsl(wgsl.into()),
+            });
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some(label),
+                layout: None,
+                module: &shader,
+                entry_point: Some("main"),
+                compilation_options: wgpu::PipelineCompilationOptions {
+                    zero_initialize_workgroup_memory: false,
+                    ..Default::default()
+                },
+                cache: None,
+            })
+        };
+        let kv_append = make_pipeline("HC4J Collective KvAppend", include_str!("vulkan/kv_append.wgsl"));
+        let gated_act_mul = make_pipeline("HC4J Collective GatedActMul", include_str!("vulkan/gated_act_mul.wgsl"));
+        let linear_trans_b = make_pipeline("HC4J Collective LinearTransB", include_str!("vulkan/linear_trans_b.wgsl"));
+
         let dummy_bias = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("HC4J Dummy Bias"),
             size: 16,
@@ -169,6 +195,9 @@ impl Node {
             gemm_bias_act,
             split_kv_attn,
             elem_mul,
+            kv_append,
+            gated_act_mul,
+            linear_trans_b,
             dummy_bias,
             max_workgroups: limits.max_compute_workgroups_per_dimension,
         })
@@ -534,6 +563,13 @@ impl WgpuStagedBackend {
         Ok(id)
     }
 
+    pub fn alloc_bytes(&self, rank: usize, byte_len: u64) -> Hc4jResult<u64> {
+        if byte_len == 0 {
+            return Err(Hc4jError::InvalidParam("collective buffer byte_len must be non-zero"));
+        }
+        self.alloc(rank, byte_len.div_ceil(4))
+    }
+
     pub fn free(&self, id: u64) -> Hc4jResult<()> {
         self.buffers
             .lock()
@@ -556,6 +592,25 @@ impl WgpuStagedBackend {
                 return Err(Hc4jError::InvalidParam("write length does not match the buffer"));
             }
             node.upload(&buf.buffer, 0, bytemuck::cast_slice(data))
+        })
+    }
+
+    pub fn write_bytes(&self, id: u64, data: &[u8]) -> Hc4jResult<()> {
+        if data.is_empty() {
+            return Err(Hc4jError::InvalidParam("write_bytes data must be non-empty"));
+        }
+        self.with_buf(id, |buf, node| {
+            let aligned_len = (data.len() + 3) & !3;
+            if (aligned_len as u64) > buf.elements * 4 {
+                return Err(Hc4jError::InvalidParam("write_bytes exceeds buffer capacity"));
+            }
+            if data.len() == aligned_len {
+                node.upload(&buf.buffer, 0, data)
+            } else {
+                let mut padded = vec![0u8; aligned_len];
+                padded[..data.len()].copy_from_slice(data);
+                node.upload(&buf.buffer, 0, &padded)
+            }
         })
     }
 
@@ -797,7 +852,7 @@ impl WgpuStagedBackend {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn split_kv_attn(
+    pub fn split_kv_attn_strided(
         &self,
         rank: usize,
         buf_q: u64,
@@ -809,6 +864,7 @@ impl WgpuStagedBackend {
         num_kv_heads: u32,
         head_dim: u32,
         local_tokens: u32,
+        cache_stride_tokens: u32,
         scale: f32,
     ) -> Hc4jResult<()> {
         if rank >= self.nodes.len() {
@@ -827,6 +883,16 @@ impl WgpuStagedBackend {
         if !scale.is_finite() {
             return Err(Hc4jError::InvalidParam("split_kv_attn scale must be finite"));
         }
+        let stride_tokens = if cache_stride_tokens == 0 {
+            local_tokens
+        } else {
+            cache_stride_tokens
+        };
+        if stride_tokens < local_tokens {
+            return Err(Hc4jError::InvalidParam(
+                "split_kv_attn cache_stride_tokens must be >= local_tokens",
+            ));
+        }
 
         let node = &self.nodes[rank];
         let guard = self.buffers.lock().unwrap_or_else(|p| p.into_inner());
@@ -839,9 +905,13 @@ impl WgpuStagedBackend {
         if b_q.rank != rank || b_k.rank != rank || b_v.rank != rank || b_o.rank != rank || b_s.rank != rank {
             return Err(Hc4jError::InvalidParam("buffers must belong to specified rank"));
         }
+        let min_kv_elems = (num_kv_heads as u64)
+            .checked_mul(stride_tokens as u64)
+            .and_then(|v| v.checked_mul(head_dim as u64))
+            .ok_or(Hc4jError::InvalidParam("split_kv KV elements overflow"))?;
         if b_q.elements < (num_heads * head_dim) as u64
-            || b_k.elements < (num_kv_heads * local_tokens * head_dim) as u64
-            || b_v.elements < (num_kv_heads * local_tokens * head_dim) as u64
+            || b_k.elements < min_kv_elems
+            || b_v.elements < min_kv_elems
             || b_o.elements < (num_heads * head_dim) as u64
             || b_s.elements < (num_heads * 2) as u64
         {
@@ -854,7 +924,7 @@ impl WgpuStagedBackend {
             head_dim,
             local_tokens,
             scale.to_bits(),
-            0,
+            cache_stride_tokens,
             0,
             0,
         ];
@@ -963,6 +1033,197 @@ impl WgpuStagedBackend {
 
         Ok(())
     }
+
+    fn dispatch_storage_uniform(
+        node: &Node,
+        pipeline: &wgpu::ComputePipeline,
+        label: &str,
+        storage_bufs: &[&wgpu::Buffer],
+        uniform_u32s: &[u32],
+        grid: (u32, u32, u32),
+    ) -> Hc4jResult<()> {
+        let uniform = node.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some(label),
+            size: std::mem::size_of_val(uniform_u32s) as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        node.queue.write_buffer(&uniform, 0, bytemuck::cast_slice(uniform_u32s));
+        let mut entries: Vec<wgpu::BindGroupEntry<'_>> = storage_bufs
+            .iter()
+            .enumerate()
+            .map(|(i, b)| wgpu::BindGroupEntry {
+                binding: i as u32,
+                resource: b.as_entire_binding(),
+            })
+            .collect();
+        entries.push(wgpu::BindGroupEntry {
+            binding: storage_bufs.len() as u32,
+            resource: uniform.as_entire_binding(),
+        });
+        let bg = node.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some(label),
+            layout: &pipeline.get_bind_group_layout(0),
+            entries: &entries,
+        });
+        let mut encoder = node
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some(label) });
+        {
+            let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some(label),
+                timestamp_writes: None,
+            });
+            cpass.set_pipeline(pipeline);
+            cpass.set_bind_group(0, &bg, &[]);
+            cpass.dispatch_workgroups(grid.0, grid.1, grid.2);
+        }
+        node.queue.submit(Some(encoder.finish()));
+        node.wait()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn kv_append_f32(
+        &self,
+        rank: usize,
+        buf_src: u64,
+        buf_cache: u64,
+        num_kv_heads: u32,
+        max_shard_tokens: u32,
+        head_dim: u32,
+        seq_len: u32,
+        pos_offset: u32,
+    ) -> Hc4jResult<()> {
+        if rank >= self.nodes.len() {
+            return Err(Hc4jError::InvalidParam("rank out of range"));
+        }
+        if num_kv_heads == 0 || max_shard_tokens == 0 || head_dim == 0 || seq_len == 0 {
+            return Err(Hc4jError::InvalidParam(
+                "kv_append_f32 dimensions must be positive",
+            ));
+        }
+        if buf_src == buf_cache {
+            return Err(Hc4jError::InvalidParam("kv_append_f32 src and cache must not alias"));
+        }
+        let end_pos = pos_offset
+            .checked_add(seq_len)
+            .ok_or(Hc4jError::InvalidParam("kv_append_f32 pos_offset + seq_len overflows u32"))?;
+        if end_pos > max_shard_tokens {
+            return Err(Hc4jError::InvalidParam("kv_append_f32 exceeds max_shard_tokens"));
+        }
+        let src_elems = u64::from(seq_len) * u64::from(num_kv_heads) * u64::from(head_dim);
+        let src_elems_u32 = u32::try_from(src_elems)
+            .map_err(|_| Hc4jError::Unsupported("kv_append_f32 elements exceed u32"))?;
+        let cache_elems = u64::from(num_kv_heads) * u64::from(max_shard_tokens) * u64::from(head_dim);
+
+        let node = &self.nodes[rank];
+        let guard = self.buffers.lock().unwrap_or_else(|p| p.into_inner());
+        let b_s = guard.get(&buf_src).ok_or(Hc4jError::InvalidParam("invalid buf_src"))?;
+        let b_c = guard.get(&buf_cache).ok_or(Hc4jError::InvalidParam("invalid buf_cache"))?;
+        if b_s.rank != rank || b_c.rank != rank {
+            return Err(Hc4jError::InvalidParam("buffers must belong to specified rank"));
+        }
+        if b_s.elements < src_elems || b_c.elements < cache_elems {
+            return Err(Hc4jError::InvalidParam("kv_append_f32 buffer size too small"));
+        }
+        let grid = fold_groups_2d(src_elems_u32.div_ceil(WORKGROUP_SIZE), node.max_workgroups)?;
+        let params = [num_kv_heads, max_shard_tokens, head_dim, seq_len, pos_offset, src_elems_u32, 0, 0];
+        Self::dispatch_storage_uniform(
+            node,
+            &node.kv_append,
+            "HC4J Collective KvAppend",
+            &[&b_s.buffer, &b_c.buffer],
+            &params,
+            grid,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn linear_transposed_b(
+        &self,
+        rank: usize,
+        buf_a: u64,
+        buf_w: u64,
+        buf_c: u64,
+        m: u32,
+        n: u32,
+        k: u32,
+        weight_format: u32,
+    ) -> Hc4jResult<()> {
+        if rank >= self.nodes.len() {
+            return Err(Hc4jError::InvalidParam("rank out of range"));
+        }
+        if m == 0 || n == 0 || k == 0 {
+            return Err(Hc4jError::InvalidParam("linear_transposed_b requires positive m, n, k"));
+        }
+        let req_w_words = linear_trans_b_weight_bytes(n, k, weight_format)?.div_ceil(4);
+        let a_elems = u64::from(m) * u64::from(k);
+        let c_elems = u64::from(m) * u64::from(n);
+
+        let node = &self.nodes[rank];
+        let guard = self.buffers.lock().unwrap_or_else(|p| p.into_inner());
+        let b_a = guard.get(&buf_a).ok_or(Hc4jError::InvalidParam("invalid buf_a"))?;
+        let b_w = guard.get(&buf_w).ok_or(Hc4jError::InvalidParam("invalid buf_w"))?;
+        let b_c = guard.get(&buf_c).ok_or(Hc4jError::InvalidParam("invalid buf_c"))?;
+        if b_a.rank != rank || b_w.rank != rank || b_c.rank != rank {
+            return Err(Hc4jError::InvalidParam("buffers must belong to specified rank"));
+        }
+        if b_a.elements < a_elems || b_w.elements < req_w_words || b_c.elements < c_elems {
+            return Err(Hc4jError::InvalidParam("linear_transposed_b buffer size too small"));
+        }
+        let grid = if m == 1 {
+            fold_groups_2d(n.div_ceil(8), node.max_workgroups)?
+        } else {
+            (n.div_ceil(16), m.div_ceil(16), 1)
+        };
+        let params = [m, n, k, weight_format];
+        Self::dispatch_storage_uniform(
+            node,
+            &node.linear_trans_b,
+            "HC4J Collective LinearTransB",
+            &[&b_a.buffer, &b_w.buffer, &b_c.buffer],
+            &params,
+            grid,
+        )
+    }
+
+    pub fn gated_act_mul(
+        &self,
+        rank: usize,
+        buf_gate: u64,
+        buf_up: u64,
+        buf_out: u64,
+        len: u32,
+        use_geglu: bool,
+    ) -> Hc4jResult<()> {
+        if rank >= self.nodes.len() {
+            return Err(Hc4jError::InvalidParam("rank out of range"));
+        }
+        if len == 0 {
+            return Ok(());
+        }
+        let node = &self.nodes[rank];
+        let guard = self.buffers.lock().unwrap_or_else(|p| p.into_inner());
+        let b_g = guard.get(&buf_gate).ok_or(Hc4jError::InvalidParam("invalid buf_gate"))?;
+        let b_u = guard.get(&buf_up).ok_or(Hc4jError::InvalidParam("invalid buf_up"))?;
+        let b_o = guard.get(&buf_out).ok_or(Hc4jError::InvalidParam("invalid buf_out"))?;
+        if b_g.rank != rank || b_u.rank != rank || b_o.rank != rank {
+            return Err(Hc4jError::InvalidParam("buffers must belong to specified rank"));
+        }
+        if b_g.elements < len as u64 || b_u.elements < len as u64 || b_o.elements < len as u64 {
+            return Err(Hc4jError::InvalidParam("gated_act_mul buffer size too small"));
+        }
+        let grid = fold_groups_2d(len.div_ceil(WORKGROUP_SIZE), node.max_workgroups)?;
+        let params = [len, u32::from(use_geglu), 0, 0];
+        Self::dispatch_storage_uniform(
+            node,
+            &node.gated_act_mul,
+            "HC4J Collective GatedActMul",
+            &[&b_g.buffer, &b_u.buffer, &b_o.buffer],
+            &params,
+            grid,
+        )
+    }
 }
 
 impl CollectiveBackend for WgpuStagedBackend {
@@ -986,12 +1247,20 @@ impl CollectiveBackend for WgpuStagedBackend {
         self.alloc(rank, elements)
     }
 
+    fn alloc_bytes(&self, rank: usize, byte_len: u64) -> Hc4jResult<u64> {
+        self.alloc_bytes(rank, byte_len)
+    }
+
     fn free(&self, buffer_id: u64) -> Hc4jResult<()> {
         self.free(buffer_id)
     }
 
     fn write(&self, buffer_id: u64, data: &[f32]) -> Hc4jResult<()> {
         self.write(buffer_id, data)
+    }
+
+    fn write_bytes(&self, buffer_id: u64, data: &[u8]) -> Hc4jResult<()> {
+        self.write_bytes(buffer_id, data)
     }
 
     fn read(&self, buffer_id: u64, out: &mut [f32]) -> Hc4jResult<()> {
@@ -1021,7 +1290,7 @@ impl CollectiveBackend for WgpuStagedBackend {
         self.gemm_bias_act(rank, buf_a, buf_b, buf_bias, buf_c, m, n, k, flags)
     }
 
-    fn split_kv_attn(
+    fn split_kv_attn_strided(
         &self,
         rank: usize,
         buf_q: u64,
@@ -1033,9 +1302,10 @@ impl CollectiveBackend for WgpuStagedBackend {
         num_kv_heads: u32,
         head_dim: u32,
         local_tokens: u32,
+        cache_stride_tokens: u32,
         scale: f32,
     ) -> Hc4jResult<()> {
-        self.split_kv_attn(
+        self.split_kv_attn_strided(
             rank,
             buf_q,
             buf_k,
@@ -1046,8 +1316,49 @@ impl CollectiveBackend for WgpuStagedBackend {
             num_kv_heads,
             head_dim,
             local_tokens,
+            cache_stride_tokens,
             scale,
         )
+    }
+
+    fn kv_append_f32(
+        &self,
+        rank: usize,
+        buf_src: u64,
+        buf_cache: u64,
+        num_kv_heads: u32,
+        max_shard_tokens: u32,
+        head_dim: u32,
+        seq_len: u32,
+        pos_offset: u32,
+    ) -> Hc4jResult<()> {
+        self.kv_append_f32(rank, buf_src, buf_cache, num_kv_heads, max_shard_tokens, head_dim, seq_len, pos_offset)
+    }
+
+    fn linear_transposed_b(
+        &self,
+        rank: usize,
+        buf_a: u64,
+        buf_w: u64,
+        buf_c: u64,
+        m: u32,
+        n: u32,
+        k: u32,
+        weight_format: u32,
+    ) -> Hc4jResult<()> {
+        self.linear_transposed_b(rank, buf_a, buf_w, buf_c, m, n, k, weight_format)
+    }
+
+    fn gated_act_mul(
+        &self,
+        rank: usize,
+        buf_gate: u64,
+        buf_up: u64,
+        buf_out: u64,
+        len: u32,
+        use_geglu: bool,
+    ) -> Hc4jResult<()> {
+        self.gated_act_mul(rank, buf_gate, buf_up, buf_out, len, use_geglu)
     }
 
     fn elem_mul(

@@ -3,6 +3,7 @@
 
 pub mod chat;
 pub mod config;
+pub mod distributed;
 pub mod json;
 pub mod runner;
 pub mod safetensors;
@@ -18,6 +19,7 @@ use hc4rs::{DType, Engine, Hc4jError, Hc4jResult};
 
 pub use chat::{ChatMessage, ChatRole, ChatTemplate};
 pub use config::{ModelArch, ModelConfig};
+pub use distributed::{DistributedRuntime, DistributedTpMlp, PersistentSplitKv};
 pub use json::{JsonValue, escape_json_str};
 pub use runner::{GenerationConfig, GenerationStats, LlmRunner};
 pub use safetensors::{SafetensorsDType, SafetensorsReader, SafetensorsTensorInfo, SafetensorsWriter};
@@ -95,9 +97,20 @@ impl Model {
         }
     }
 
-    /// Consumes the weights and builds a stateful [`LlmRunner`] paired with its [`Tokenizer`] and [`ChatTemplate`].
+    /// Consumes the weights and builds a stateful [`LlmRunner`] paired with its [`Tokenizer`] and [`ChatTemplate`]
+    /// (defaulting KV cache dtype to `F16` when `head_dim % 2 == 0`).
     pub fn into_runner(self, max_seq_len: usize) -> Hc4jResult<(LlmRunner, Tokenizer, ChatTemplate)> {
         let runner = LlmRunner::new(self.config, self.weights, max_seq_len)?;
+        Ok((runner, self.tokenizer, self.chat_template))
+    }
+
+    /// Consumes the weights and builds a stateful [`LlmRunner`] with explicit KV cache dtype (`DType::F16` or `DType::F32`).
+    pub fn into_runner_with_kv_dtype(
+        self,
+        max_seq_len: usize,
+        kv_dtype: DType,
+    ) -> Hc4jResult<(LlmRunner, Tokenizer, ChatTemplate)> {
+        let runner = LlmRunner::new_with_kv_dtype(self.config, self.weights, max_seq_len, kv_dtype)?;
         Ok((runner, self.tokenizer, self.chat_template))
     }
 }

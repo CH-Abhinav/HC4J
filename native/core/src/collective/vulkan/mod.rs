@@ -16,7 +16,9 @@ use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicU64, Ordering};
 use ash::vk;
 
-use crate::collective::backend::{CollectiveBackend, DeviceProfileC, LinkInfo};
+use crate::collective::backend::{
+    CollectiveBackend, DeviceProfileC, LinkInfo, fold_groups_2d, linear_trans_b_weight_bytes,
+};
 use crate::collective::planner::{detect_islands, solve_optimal_ring, IslandInfo};
 use crate::collective::vulkan::device::{BufMem, GpuNode, alloc_device_local_concurrent, alloc_staging, build_node, create_instance, destroy_buf, device_name, device_type_str, enum_physical_devices, one_shot_submit};
 use crate::collective::vulkan::pipeline::{RankComputePipelines, ReducePipeline};
@@ -240,6 +242,13 @@ impl CollectiveBackend for VulkanP2pBackend {
         Ok(id)
     }
 
+    fn alloc_bytes(&self, rank: usize, byte_len: u64) -> Hc4jResult<u64> {
+        if byte_len == 0 {
+            return Err(Hc4jError::InvalidParam("buffer byte_len must be non-zero"));
+        }
+        self.alloc(rank, byte_len.div_ceil(4))
+    }
+
     fn free(&self, buffer_id: u64) -> Hc4jResult<()> {
         let entry = {
             let mut map = self.buffers.lock().unwrap();
@@ -285,6 +294,47 @@ impl CollectiveBackend for VulkanP2pBackend {
             node.device.cmd_copy_buffer(cb, staging.buffer, buffer, &[region]);
         });
 
+        destroy_buf(node, &staging);
+        res
+    }
+
+    fn write_bytes(&self, buffer_id: u64, data: &[u8]) -> Hc4jResult<()> {
+        if data.is_empty() {
+            return Err(Hc4jError::InvalidParam("write_bytes data must be non-empty"));
+        }
+        let (node, buffer, elements) = {
+            let map = self.buffers.lock().unwrap();
+            let &(rank, ref buf, elements) = map
+                .get(&buffer_id)
+                .ok_or(Hc4jError::InvalidParam("invalid collective buffer id"))?;
+            (&self.nodes[rank], buf.buffer, elements)
+        };
+        let aligned_len = (data.len() + 3) & !3;
+        if aligned_len > elements * 4 {
+            return Err(Hc4jError::InvalidParam("write_bytes exceeds buffer capacity"));
+        }
+        let byte_len = aligned_len as vk::DeviceSize;
+        let staging = alloc_staging(node, byte_len, vk::BufferUsageFlags::TRANSFER_SRC)?;
+        unsafe {
+            let ptr = node
+                .device
+                .map_memory(staging.memory, 0, staging.size, vk::MemoryMapFlags::empty())
+                .map_err(|e| Hc4jError::Device(format!("map staging buffer failed: {e}")))?
+                as *mut u8;
+            std::ptr::copy_nonoverlapping(data.as_ptr(), ptr, data.len());
+            if aligned_len > data.len() {
+                std::ptr::write_bytes(ptr.add(data.len()), 0, aligned_len - data.len());
+            }
+            node.device.unmap_memory(staging.memory);
+        }
+        let res = one_shot_submit(node, |cb| unsafe {
+            let region = vk::BufferCopy {
+                src_offset: 0,
+                dst_offset: 0,
+                size: byte_len,
+            };
+            node.device.cmd_copy_buffer(cb, staging.buffer, buffer, &[region]);
+        });
         destroy_buf(node, &staging);
         res
     }
@@ -488,7 +538,7 @@ impl CollectiveBackend for VulkanP2pBackend {
         pipes.gemm.dispatch(node, raw_a, raw_b, raw_bias, raw_c, m, n, k, flags)
     }
 
-    fn split_kv_attn(
+    fn split_kv_attn_strided(
         &self,
         rank: usize,
         buf_q: u64,
@@ -500,6 +550,7 @@ impl CollectiveBackend for VulkanP2pBackend {
         num_kv_heads: u32,
         head_dim: u32,
         local_tokens: u32,
+        cache_stride_tokens: u32,
         scale: f32,
     ) -> Hc4jResult<()> {
         if rank >= self.nodes.len() {
@@ -518,6 +569,16 @@ impl CollectiveBackend for VulkanP2pBackend {
         if !scale.is_finite() {
             return Err(Hc4jError::InvalidParam("split_kv_attn scale must be finite"));
         }
+        let stride_tokens = if cache_stride_tokens == 0 {
+            local_tokens
+        } else {
+            cache_stride_tokens
+        };
+        if stride_tokens < local_tokens {
+            return Err(Hc4jError::InvalidParam(
+                "split_kv_attn cache_stride_tokens must be >= local_tokens",
+            ));
+        }
         let node = &self.nodes[rank];
 
         let (raw_q, raw_k, raw_v, raw_o, raw_stats) = {
@@ -531,9 +592,13 @@ impl CollectiveBackend for VulkanP2pBackend {
             if r_q != rank || r_k != rank || r_v != rank || r_o != rank || r_s != rank {
                 return Err(Hc4jError::InvalidParam("split_kv buffers must belong to specified rank"));
             }
+            let min_kv_elems = (num_kv_heads as usize)
+                .checked_mul(stride_tokens as usize)
+                .and_then(|v| v.checked_mul(head_dim as usize))
+                .ok_or(Hc4jError::InvalidParam("split_kv KV elements overflow"))?;
             if elems_q < (num_heads * head_dim) as usize
-                || elems_k < (num_kv_heads * local_tokens * head_dim) as usize
-                || elems_v < (num_kv_heads * local_tokens * head_dim) as usize
+                || elems_k < min_kv_elems
+                || elems_v < min_kv_elems
                 || elems_o < (num_heads * head_dim) as usize
                 || elems_s < (num_heads * 2) as usize
             {
@@ -555,8 +620,150 @@ impl CollectiveBackend for VulkanP2pBackend {
             num_kv_heads,
             head_dim,
             local_tokens,
+            cache_stride_tokens,
             scale,
         )
+    }
+
+    fn kv_append_f32(
+        &self,
+        rank: usize,
+        buf_src: u64,
+        buf_cache: u64,
+        num_kv_heads: u32,
+        max_shard_tokens: u32,
+        head_dim: u32,
+        seq_len: u32,
+        pos_offset: u32,
+    ) -> Hc4jResult<()> {
+        if rank >= self.nodes.len() {
+            return Err(Hc4jError::InvalidParam("rank out of range"));
+        }
+        if num_kv_heads == 0 || max_shard_tokens == 0 || head_dim == 0 || seq_len == 0 {
+            return Err(Hc4jError::InvalidParam(
+                "kv_append_f32 dimensions (num_kv_heads, max_shard_tokens, head_dim, seq_len) must be positive",
+            ));
+        }
+        if buf_src == buf_cache {
+            return Err(Hc4jError::InvalidParam("kv_append_f32 src and cache must not alias"));
+        }
+        let end_pos = pos_offset
+            .checked_add(seq_len)
+            .ok_or(Hc4jError::InvalidParam("kv_append_f32 pos_offset + seq_len overflows u32"))?;
+        if end_pos > max_shard_tokens {
+            return Err(Hc4jError::InvalidParam("kv_append_f32 exceeds max_shard_tokens"));
+        }
+
+        let src_elems = u64::from(seq_len) * u64::from(num_kv_heads) * u64::from(head_dim);
+        let src_elems_u32 = u32::try_from(src_elems)
+            .map_err(|_| Hc4jError::Unsupported("kv_append_f32 elements exceed u32"))?;
+        let cache_elems = u64::from(num_kv_heads) * u64::from(max_shard_tokens) * u64::from(head_dim);
+
+        let node = &self.nodes[rank];
+        let (raw_src, raw_cache) = {
+            let map = self.buffers.lock().unwrap();
+            let (r_s, b_s, elems_s) = map.get(&buf_src).copied().ok_or(Hc4jError::InvalidParam("invalid buf_src"))?;
+            let (r_c, b_c, elems_c) = map.get(&buf_cache).copied().ok_or(Hc4jError::InvalidParam("invalid buf_cache"))?;
+            if r_s != rank || r_c != rank {
+                return Err(Hc4jError::InvalidParam("kv_append_f32 buffers must belong to specified rank"));
+            }
+            if (elems_s as u64) < src_elems || (elems_c as u64) < cache_elems {
+                return Err(Hc4jError::InvalidParam("kv_append_f32 buffer size too small"));
+            }
+            (b_s.buffer, b_c.buffer)
+        };
+
+        let groups = src_elems_u32.div_ceil(256);
+        let max_dim = node.props.limits.max_compute_work_group_count[0].min(65_535);
+        let (gx, gy, gz) = fold_groups_2d(groups, max_dim)?;
+        let params: [u32; 8] = [num_kv_heads, max_shard_tokens, head_dim, seq_len, pos_offset, src_elems_u32, 0, 0];
+        let pipes = self.rank_pipelines[rank].lock().unwrap();
+        pipes.kv_append.dispatch(node, &[raw_src, raw_cache], &params, gx, gy, gz)
+    }
+
+    fn linear_transposed_b(
+        &self,
+        rank: usize,
+        buf_a: u64,
+        buf_w: u64,
+        buf_c: u64,
+        m: u32,
+        n: u32,
+        k: u32,
+        weight_format: u32,
+    ) -> Hc4jResult<()> {
+        if rank >= self.nodes.len() {
+            return Err(Hc4jError::InvalidParam("rank out of range"));
+        }
+        if m == 0 || n == 0 || k == 0 {
+            return Err(Hc4jError::InvalidParam("linear_transposed_b requires positive m, n, k"));
+        }
+        let req_w_bytes = linear_trans_b_weight_bytes(n, k, weight_format)?;
+        let req_w_words = req_w_bytes.div_ceil(4);
+        let a_elems = u64::from(m) * u64::from(k);
+        let c_elems = u64::from(m) * u64::from(n);
+
+        let node = &self.nodes[rank];
+        let (raw_a, raw_w, raw_c) = {
+            let map = self.buffers.lock().unwrap();
+            let (r_a, b_a, elems_a) = map.get(&buf_a).copied().ok_or(Hc4jError::InvalidParam("invalid buf_a"))?;
+            let (r_w, b_w, elems_w) = map.get(&buf_w).copied().ok_or(Hc4jError::InvalidParam("invalid buf_w"))?;
+            let (r_c, b_c, elems_c) = map.get(&buf_c).copied().ok_or(Hc4jError::InvalidParam("invalid buf_c"))?;
+            if r_a != rank || r_w != rank || r_c != rank {
+                return Err(Hc4jError::InvalidParam("linear_transposed_b buffers must belong to specified rank"));
+            }
+            if (elems_a as u64) < a_elems || (elems_w as u64) < req_w_words || (elems_c as u64) < c_elems {
+                return Err(Hc4jError::InvalidParam("linear_transposed_b buffer size too small"));
+            }
+            (b_a.buffer, b_w.buffer, b_c.buffer)
+        };
+
+        let max_dim = node.props.limits.max_compute_work_group_count[0].min(65_535);
+        let (gx, gy, gz) = if m == 1 {
+            fold_groups_2d(n.div_ceil(8), max_dim)?
+        } else {
+            (n.div_ceil(16), m.div_ceil(16), 1)
+        };
+        let params: [u32; 4] = [m, n, k, weight_format];
+        let pipes = self.rank_pipelines[rank].lock().unwrap();
+        pipes.linear_trans_b.dispatch(node, &[raw_a, raw_w, raw_c], &params, gx, gy, gz)
+    }
+
+    fn gated_act_mul(
+        &self,
+        rank: usize,
+        buf_gate: u64,
+        buf_up: u64,
+        buf_out: u64,
+        len: u32,
+        use_geglu: bool,
+    ) -> Hc4jResult<()> {
+        if rank >= self.nodes.len() {
+            return Err(Hc4jError::InvalidParam("rank out of range"));
+        }
+        if len == 0 {
+            return Ok(());
+        }
+        let node = &self.nodes[rank];
+        let (raw_g, raw_u, raw_o) = {
+            let map = self.buffers.lock().unwrap();
+            let (r_g, b_g, elems_g) = map.get(&buf_gate).copied().ok_or(Hc4jError::InvalidParam("invalid buf_gate"))?;
+            let (r_u, b_u, elems_u) = map.get(&buf_up).copied().ok_or(Hc4jError::InvalidParam("invalid buf_up"))?;
+            let (r_o, b_o, elems_o) = map.get(&buf_out).copied().ok_or(Hc4jError::InvalidParam("invalid buf_out"))?;
+            if r_g != rank || r_u != rank || r_o != rank {
+                return Err(Hc4jError::InvalidParam("gated_act_mul buffers must belong to specified rank"));
+            }
+            if elems_g < len as usize || elems_u < len as usize || elems_o < len as usize {
+                return Err(Hc4jError::InvalidParam("gated_act_mul buffer size too small"));
+            }
+            (b_g.buffer, b_u.buffer, b_o.buffer)
+        };
+
+        let max_dim = node.props.limits.max_compute_work_group_count[0].min(65_535);
+        let (gx, gy, gz) = fold_groups_2d(len.div_ceil(256), max_dim)?;
+        let params: [u32; 4] = [len, u32::from(use_geglu), 0, 0];
+        let pipes = self.rank_pipelines[rank].lock().unwrap();
+        pipes.gated_act_mul.dispatch(node, &[raw_g, raw_u, raw_o], &params, gx, gy, gz)
     }
 
     fn elem_mul(
@@ -1724,5 +1931,180 @@ mod tests {
             backend.free(buf_bias).unwrap();
             backend.free(buf_c).unwrap();
         }
+    }
+
+    fn verify_collective_rank_primitives(backend: &dyn CollectiveBackend, label: &str) {
+        use crate::collective::cpu_kernels::f16_bits_to_f32;
+        use crate::kernels::quant::{QuantType, dequantize_row_cpu, quantize_row_cpu};
+
+        // 1. kv_append_f32 + split_kv_attn_strided
+        let (num_heads, num_kv_heads, head_dim, max_shard_tokens) = (4usize, 2usize, 64usize, 16usize);
+        let (seq_pre, local_tokens) = (5usize, 6usize);
+        let scale = 1.0f32 / (head_dim as f32).sqrt();
+
+        let k_seq: Vec<f32> = (0..local_tokens * num_kv_heads * head_dim)
+            .map(|i| (((i * 11 + 3) % 73) as f32 - 36.0) * 0.03)
+            .collect();
+        let v_seq: Vec<f32> = (0..local_tokens * num_kv_heads * head_dim)
+            .map(|i| (((i * 7 + 19) % 67) as f32 - 33.0) * 0.03)
+            .collect();
+        let q_data: Vec<f32> = (0..num_heads * head_dim)
+            .map(|i| (((i * 13 + 5) % 59) as f32 - 29.0) * 0.04)
+            .collect();
+
+        let k_cache = backend.alloc(0, (num_kv_heads * max_shard_tokens * head_dim) as u64).unwrap();
+        let v_cache = backend.alloc(0, (num_kv_heads * max_shard_tokens * head_dim) as u64).unwrap();
+        let k_pre = backend.alloc(0, (seq_pre * num_kv_heads * head_dim) as u64).unwrap();
+        let v_pre = backend.alloc(0, (seq_pre * num_kv_heads * head_dim) as u64).unwrap();
+        let k_one = backend.alloc(0, (num_kv_heads * head_dim) as u64).unwrap();
+        let v_one = backend.alloc(0, (num_kv_heads * head_dim) as u64).unwrap();
+        let buf_q = backend.alloc(0, (num_heads * head_dim) as u64).unwrap();
+        let buf_o = backend.alloc(0, (num_heads * head_dim) as u64).unwrap();
+        let buf_s = backend.alloc(0, (num_heads * 2) as u64).unwrap();
+
+        let split_at = seq_pre * num_kv_heads * head_dim;
+        backend.write(k_pre, &k_seq[..split_at]).unwrap();
+        backend.write(v_pre, &v_seq[..split_at]).unwrap();
+        backend.kv_append_f32(0, k_pre, k_cache, num_kv_heads as u32, max_shard_tokens as u32, head_dim as u32, seq_pre as u32, 0).unwrap();
+        backend.kv_append_f32(0, v_pre, v_cache, num_kv_heads as u32, max_shard_tokens as u32, head_dim as u32, seq_pre as u32, 0).unwrap();
+
+        backend.write(k_one, &k_seq[split_at..]).unwrap();
+        backend.write(v_one, &v_seq[split_at..]).unwrap();
+        backend.kv_append_f32(0, k_one, k_cache, num_kv_heads as u32, max_shard_tokens as u32, head_dim as u32, 1, seq_pre as u32).unwrap();
+        backend.kv_append_f32(0, v_one, v_cache, num_kv_heads as u32, max_shard_tokens as u32, head_dim as u32, 1, seq_pre as u32).unwrap();
+
+        backend.write(buf_q, &q_data).unwrap();
+        backend.split_kv_attn_strided(
+            0, buf_q, k_cache, v_cache, buf_o, buf_s,
+            num_heads as u32, num_kv_heads as u32, head_dim as u32,
+            local_tokens as u32, max_shard_tokens as u32, scale,
+        ).unwrap();
+
+        let mut got_o = vec![0.0f32; num_heads * head_dim];
+        let mut got_s = vec![0.0f32; num_heads * 2];
+        backend.read(buf_o, &mut got_o).unwrap();
+        backend.read(buf_s, &mut got_s).unwrap();
+
+        let mut k_packed = vec![0.0f32; num_kv_heads * local_tokens * head_dim];
+        let mut v_packed = vec![0.0f32; num_kv_heads * local_tokens * head_dim];
+        for h in 0..num_kv_heads {
+            for t in 0..local_tokens {
+                for d in 0..head_dim {
+                    k_packed[(h * local_tokens + t) * head_dim + d] = k_seq[(t * num_kv_heads + h) * head_dim + d];
+                    v_packed[(h * local_tokens + t) * head_dim + d] = v_seq[(t * num_kv_heads + h) * head_dim + d];
+                }
+            }
+        }
+        let (ref_o, ref_s) = cpu_split_kv_attn(&q_data, &k_packed, &v_packed, num_heads, num_kv_heads, head_dim, local_tokens, scale);
+        for i in 0..got_o.len() {
+            assert!((got_o[i] - ref_o[i]).abs() <= 1e-4, "{label} strided split_kv_attn mismatch at {i}: got {}, exp {}", got_o[i], ref_o[i]);
+        }
+        for i in 0..got_s.len() {
+            assert!((got_s[i] - ref_s[i]).abs() <= 1e-3, "{label} strided stats mismatch at {i}: got {}, exp {}", got_s[i], ref_s[i]);
+        }
+        for id in [k_cache, v_cache, k_pre, v_pre, k_one, v_one, buf_q, buf_o, buf_s] {
+            backend.free(id).unwrap();
+        }
+
+        // 2. gated_act_mul (SwiGLU & GeGLU)
+        let n_act = 517usize;
+        let g_vec: Vec<f32> = (0..n_act).map(|i| ((i % 41) as f32 - 20.0) * 0.15).collect();
+        let u_vec: Vec<f32> = (0..n_act).map(|i| ((i % 29) as f32 - 14.0) * 0.2).collect();
+        let bg = backend.alloc(0, n_act as u64).unwrap();
+        let bu = backend.alloc(0, n_act as u64).unwrap();
+        let bo = backend.alloc(0, n_act as u64).unwrap();
+        backend.write(bg, &g_vec).unwrap();
+        backend.write(bu, &u_vec).unwrap();
+        for use_geglu in [false, true] {
+            backend.gated_act_mul(0, bg, bu, bo, n_act as u32, use_geglu).unwrap();
+            let mut out = vec![0.0f32; n_act];
+            backend.read(bo, &mut out).unwrap();
+            for i in 0..n_act {
+                let g = g_vec[i] as f64;
+                let act = if use_geglu {
+                    let c = (0.7978845608028654 * (g + 0.044715 * g * g * g)).clamp(-10.0, 10.0);
+                    0.5 * g * (1.0 + c.tanh())
+                } else {
+                    g / (1.0 + (-g).exp())
+                };
+                let exp = (act * u_vec[i] as f64) as f32;
+                assert!((out[i] - exp).abs() <= 1e-4, "{label} gated_act_mul(geglu={use_geglu}) mismatch at {i}: got {}, exp {exp}", out[i]);
+            }
+        }
+        backend.free(bg).unwrap();
+        backend.free(bu).unwrap();
+        backend.free(bo).unwrap();
+
+        // 3. linear_transposed_b across F32, F16, Q4_0, Q8_0, Q4_K, Q6_K for M=1 and M=19
+        let formats: [(u32, Option<QuantType>); 6] = [
+            (0, None),
+            (1, None),
+            (2, Some(QuantType::Q4_0)),
+            (3, Some(QuantType::Q8_0)),
+            (4, Some(QuantType::Q4_K)),
+            (5, Some(QuantType::Q6_K)),
+        ];
+        for (fmt_code, qopt) in formats {
+            for &m in &[1usize, 19usize] {
+                let (n, k) = (41usize, 512usize);
+                let a_vals: Vec<f32> = (0..m * k).map(|i| (((i * 7 + 3) % 53) as f32 - 26.0) * 0.03).collect();
+                let w_src: Vec<f32> = (0..n * k).map(|i| (((i * 13 + 5) % 67) as f32 - 33.0) * 0.025).collect();
+                let (w_bytes, w_ref): (Vec<u8>, Vec<f32>) = if let Some(qt) = qopt {
+                    let qb = quantize_row_cpu(qt, &w_src).unwrap();
+                    let mut deq = vec![0.0f32; n * k];
+                    dequantize_row_cpu(qt, &qb, &mut deq).unwrap();
+                    (qb, deq)
+                } else if fmt_code == 1 {
+                    let mut bytes = Vec::with_capacity(w_src.len() * 2);
+                    let mut deq = Vec::with_capacity(w_src.len());
+                    for &v in &w_src {
+                        let bits = {
+                            let b = v.to_bits();
+                            let sign = ((b >> 16) & 0x8000) as u16;
+                            let exp = ((b >> 23) & 0xff) as i32 - 112;
+                            let frac = b & 0x7f_ffff;
+                            if exp <= 0 { sign } else if exp >= 31 { sign | 0x7c00 } else { sign | ((exp as u16) << 10) | ((frac >> 13) as u16) }
+                        };
+                        bytes.extend_from_slice(&bits.to_le_bytes());
+                        deq.push(f16_bits_to_f32(bits));
+                    }
+                    (bytes, deq)
+                } else {
+                    (bytemuck::cast_slice::<f32, u8>(&w_src).to_vec(), w_src.clone())
+                };
+
+                let ba = backend.alloc(0, (m * k) as u64).unwrap();
+                let bw = backend.alloc_bytes(0, w_bytes.len() as u64).unwrap();
+                let bc = backend.alloc(0, (m * n) as u64).unwrap();
+                backend.write(ba, &a_vals).unwrap();
+                backend.write_bytes(bw, &w_bytes).unwrap();
+                backend.linear_transposed_b(0, ba, bw, bc, m as u32, n as u32, k as u32, fmt_code).unwrap();
+                let mut got = vec![0.0f32; m * n];
+                backend.read(bc, &mut got).unwrap();
+
+                for r in 0..m {
+                    for c in 0..n {
+                        let mut acc = 0.0f64;
+                        for kk in 0..k {
+                            acc += a_vals[r * k + kk] as f64 * w_ref[c * k + kk] as f64;
+                        }
+                        let diff = (got[r * n + c] as f64 - acc).abs();
+                        assert!(diff <= 1e-3, "{label} linear_transposed_b(fmt={fmt_code}, m={m}) ({r},{c}): got={}, exp={acc}", got[r * n + c]);
+                    }
+                }
+                backend.free(ba).unwrap();
+                backend.free(bw).unwrap();
+                backend.free(bc).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn test_collective_rank_primitives_vulkan_and_wgpu() {
+        if let Ok(vk) = VulkanP2pBackend::new(2) {
+            verify_collective_rank_primitives(&vk, "vulkan-p2p");
+        }
+        let wgpu_b = crate::collective::wgpu_backend::WgpuStagedBackend::create(2).expect("wgpu create");
+        verify_collective_rank_primitives(&wgpu_b, "wgpu-staged");
     }
 }

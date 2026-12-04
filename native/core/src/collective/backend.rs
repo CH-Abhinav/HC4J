@@ -1,4 +1,63 @@
-use crate::engine::error::Hc4jResult;
+use crate::engine::error::{Hc4jError, Hc4jResult};
+
+/// Returns required raw byte size for `W[n, k]` in `weight_format`
+/// (`0 = F32, 1 = F16, 2 = Q4_0, 3 = Q8_0, 4 = Q4_K, 5 = Q6_K`).
+pub(crate) fn linear_trans_b_weight_bytes(n: u32, k: u32, weight_format: u32) -> Hc4jResult<u64> {
+    if n == 0 || k == 0 {
+        return Err(Hc4jError::InvalidParam("linear_transposed_b requires positive m, n, k"));
+    }
+    let total = u64::from(n)
+        .checked_mul(u64::from(k))
+        .ok_or(Hc4jError::InvalidParam("weight element count overflows u64"))?;
+    match weight_format {
+        0 => total.checked_mul(4).ok_or(Hc4jError::InvalidParam("F32 weight bytes overflow")),
+        1 => {
+            if !k.is_multiple_of(2) {
+                return Err(Hc4jError::InvalidParam("F16 weight requires even k"));
+            }
+            total.checked_mul(2).ok_or(Hc4jError::InvalidParam("F16 weight bytes overflow"))
+        }
+        2 => {
+            if !k.is_multiple_of(32) {
+                return Err(Hc4jError::InvalidParam("Q4_0 weight requires k divisible by 32"));
+            }
+            (total / 32).checked_mul(18).ok_or(Hc4jError::InvalidParam("Q4_0 weight bytes overflow"))
+        }
+        3 => {
+            if !k.is_multiple_of(32) {
+                return Err(Hc4jError::InvalidParam("Q8_0 weight requires k divisible by 32"));
+            }
+            (total / 32).checked_mul(34).ok_or(Hc4jError::InvalidParam("Q8_0 weight bytes overflow"))
+        }
+        4 => {
+            if !k.is_multiple_of(256) {
+                return Err(Hc4jError::InvalidParam("Q4_K weight requires k divisible by 256"));
+            }
+            (total / 256).checked_mul(144).ok_or(Hc4jError::InvalidParam("Q4_K weight bytes overflow"))
+        }
+        5 => {
+            if !k.is_multiple_of(256) {
+                return Err(Hc4jError::InvalidParam("Q6_K weight requires k divisible by 256"));
+            }
+            (total / 256).checked_mul(210).ok_or(Hc4jError::InvalidParam("Q6_K weight bytes overflow"))
+        }
+        _ => Err(Hc4jError::InvalidParam("unknown linear_transposed_b weight_format")),
+    }
+}
+
+/// Folds `total_groups` into `(gx, gy, 1)` where neither axis exceeds `max_dim`.
+pub(crate) fn fold_groups_2d(total_groups: u32, max_dim: u32) -> Hc4jResult<(u32, u32, u32)> {
+    let lim = max_dim.max(1);
+    let g = total_groups.max(1);
+    if g <= lim {
+        return Ok((g, 1, 1));
+    }
+    let gy = g.div_ceil(lim);
+    if gy > lim {
+        return Err(Hc4jError::Unsupported("collective dispatch exceeds 2-D workgroup limit"));
+    }
+    Ok((g.div_ceil(gy), gy, 1))
+}
 
 // ============================================================================
 // Transport constants matching Java hc4j.collective.Transport
@@ -96,8 +155,10 @@ pub trait CollectiveBackend: Send + Sync {
     fn device_name(&self, rank: usize) -> Hc4jResult<String>;
     fn links(&self) -> &[LinkInfo];
     fn alloc(&self, rank: usize, elements: u64) -> Hc4jResult<u64>;
+    fn alloc_bytes(&self, rank: usize, byte_len: u64) -> Hc4jResult<u64>;
     fn free(&self, buffer_id: u64) -> Hc4jResult<()>;
     fn write(&self, buffer_id: u64, data: &[f32]) -> Hc4jResult<()>;
+    fn write_bytes(&self, buffer_id: u64, data: &[u8]) -> Hc4jResult<()>;
     fn read(&self, buffer_id: u64, out: &mut [f32]) -> Hc4jResult<()>;
     fn allreduce_sum(&self, buffers: &[u64]) -> Hc4jResult<()>;
 
@@ -132,6 +193,74 @@ pub trait CollectiveBackend: Send + Sync {
         head_dim: u32,
         local_tokens: u32,
         scale: f32,
+    ) -> Hc4jResult<()> {
+        self.split_kv_attn_strided(
+            rank,
+            buf_q,
+            buf_k,
+            buf_v,
+            buf_out_o,
+            buf_out_stats,
+            num_heads,
+            num_kv_heads,
+            head_dim,
+            local_tokens,
+            local_tokens,
+            scale,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn split_kv_attn_strided(
+        &self,
+        rank: usize,
+        buf_q: u64,
+        buf_k: u64,
+        buf_v: u64,
+        buf_out_o: u64,
+        buf_out_stats: u64,
+        num_heads: u32,
+        num_kv_heads: u32,
+        head_dim: u32,
+        local_tokens: u32,
+        cache_stride_tokens: u32,
+        scale: f32,
+    ) -> Hc4jResult<()>;
+
+    #[allow(clippy::too_many_arguments)]
+    fn kv_append_f32(
+        &self,
+        rank: usize,
+        buf_src: u64,
+        buf_cache: u64,
+        num_kv_heads: u32,
+        max_shard_tokens: u32,
+        head_dim: u32,
+        seq_len: u32,
+        pos_offset: u32,
+    ) -> Hc4jResult<()>;
+
+    #[allow(clippy::too_many_arguments)]
+    fn linear_transposed_b(
+        &self,
+        rank: usize,
+        buf_a: u64,
+        buf_w: u64,
+        buf_c: u64,
+        m: u32,
+        n: u32,
+        k: u32,
+        weight_format: u32,
+    ) -> Hc4jResult<()>;
+
+    fn gated_act_mul(
+        &self,
+        rank: usize,
+        buf_gate: u64,
+        buf_up: u64,
+        buf_out: u64,
+        len: u32,
+        use_geglu: bool,
     ) -> Hc4jResult<()>;
 
     fn elem_mul(

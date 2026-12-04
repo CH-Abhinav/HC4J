@@ -2,7 +2,7 @@
 
 use std::io::{self, BufRead, Write};
 
-use hc4rs::{Collective, HostCpuProfile};
+use hc4rs::{Collective, DType, HostCpuProfile};
 use hc4x_llm::{
     ChatMessage, ChatRole, ChatTemplate, GenerationConfig, GenerationStats, Model, ModelArch, SamplerConfig,
     Tokenizer,
@@ -60,18 +60,33 @@ pub fn resolve_distributed_ranks(arg: Option<u32>) -> Option<u32> {
 
 fn print_stats_stderr(stats: &GenerationStats, distributed: bool) {
     let vram_mib = stats.live_vram_bytes / (1024 * 1024);
+    let kv_tag = match stats.kv_dtype {
+        DType::F16 => "f16",
+        DType::F32 => "f32",
+        DType::I32 => "i32",
+    };
     eprintln!(
-        "\n[hc4x] prefill: {:.1} tok/s ({} toks, {:.0} ms) | decode: {:.1} tok/s ({} toks, {:.0} ms) | vram: {} MiB",
+        "\n[hc4x] prefill: {:.1} tok/s ({} toks, {:.0} ms) | decode: {:.1} tok/s ({} toks, {:.0} ms) | vram: {} MiB | kv: {}",
         stats.prefill_tok_per_sec,
         stats.prompt_tokens,
         stats.prefill_ms,
         stats.decode_tok_per_sec,
         stats.generated_tokens,
         stats.decode_ms,
-        vram_mib
+        vram_mib,
+        kv_tag
     );
-    if distributed && !stats.morph_trace.is_empty() {
-        eprintln!("[hc4x] auto-morph: {}", stats.morph_trace.join(" -> "));
+    if distributed {
+        if !stats.morph_trace.is_empty() {
+            eprintln!("[hc4x] auto-morph: {}", stats.morph_trace.join(" -> "));
+        }
+        eprintln!(
+            "[hc4x] distributed: tp_ranks={:?} tp_allreduces={} split_kv_workers={} split_kv_uploaded={} B",
+            stats.tp_mlp_ranks,
+            stats.tp_allreduce_count,
+            stats.split_kv_workers,
+            stats.split_kv_uploaded_bytes
+        );
     }
 }
 
@@ -82,8 +97,13 @@ pub fn execute_run(args: &RunArgs) -> Result<(), String> {
 
     let arch = model.config.arch;
     let bos_fallback = model.config.bos_token_id.or(model.tokenizer.bos_token_id).unwrap_or(1);
+    let eff_kv = if !model.config.head_dim.is_multiple_of(2) && args.kv_dtype == DType::F16 {
+        DType::F32
+    } else {
+        args.kv_dtype
+    };
     let (mut runner, tokenizer, detected_template) = model
-        .into_runner(args.max_seq_len)
+        .into_runner_with_kv_dtype(args.max_seq_len, eff_kv)
         .map_err(|e| format!("failed to initialize LlmRunner: {e:?}"))?;
 
     let template = select_chat_template(arch, detected_template, args.chat_template);

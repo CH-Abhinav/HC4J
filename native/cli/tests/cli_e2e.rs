@@ -243,6 +243,7 @@ fn serve_openai_http_stream_and_nonstream_e2e() {
         model_name: Some("test-qwen2-q4k".to_owned()),
         max_seq_len: 128,
         dtype: hc4rs::DType::F32,
+        kv_dtype: hc4rs::DType::F16,
         chat_template: ChatTemplateArg::ChatMl,
         distributed: None,
     };

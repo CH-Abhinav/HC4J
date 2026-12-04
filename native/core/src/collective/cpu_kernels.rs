@@ -922,17 +922,41 @@ pub fn cpu_split_kv_attn_f32(
     head_dim: usize,
     scale: f32,
 ) -> Hc4jResult<()> {
+    cpu_split_kv_attn_strided_f32(
+        q, k_shard, v_shard, out_o, out_stats, tokens, tokens, num_heads, num_kv_heads, head_dim, scale,
+    )
+}
+
+/// Evaluates local online-softmax Decode Attention on Host CPU over pre-allocated
+/// `[num_kv_heads, stride_tokens, head_dim]` shards in system RAM.
+#[allow(clippy::too_many_arguments)]
+pub fn cpu_split_kv_attn_strided_f32(
+    q: &[f32],
+    k_shard: &[f32],
+    v_shard: &[f32],
+    out_o: &mut [f32],
+    out_stats: &mut [f32],
+    tokens: usize,
+    stride_tokens: usize,
+    num_heads: usize,
+    num_kv_heads: usize,
+    head_dim: usize,
+    scale: f32,
+) -> Hc4jResult<()> {
     if num_heads == 0 || num_kv_heads == 0 || head_dim == 0 {
         return Err(Hc4jError::InvalidParam("attention dimensions must be positive"));
     }
     if !num_heads.is_multiple_of(num_kv_heads) {
         return Err(Hc4jError::InvalidParam("num_heads must be divisible by num_kv_heads"));
     }
+    if stride_tokens < tokens {
+        return Err(Hc4jError::InvalidParam("CPU Split-KV stride_tokens must be >= tokens"));
+    }
     let q_elems = num_heads
         .checked_mul(head_dim)
         .ok_or(Hc4jError::InvalidParam("q size overflow"))?;
     let kv_elems = num_kv_heads
-        .checked_mul(tokens)
+        .checked_mul(stride_tokens)
         .and_then(|v| v.checked_mul(head_dim))
         .ok_or(Hc4jError::InvalidParam("kv size overflow"))?;
     let stats_elems = num_heads * 2;
@@ -957,7 +981,7 @@ pub fn cpu_split_kv_attn_f32(
     parallel_chunks(num_heads, run_par, |h| {
         let kv_h = h / group_size;
         let q_vec = &q[h * head_dim..(h + 1) * head_dim];
-        let kv_base = kv_h * tokens * head_dim;
+        let kv_base = kv_h * stride_tokens * head_dim;
 
         let mut scores = vec![0.0f32; tokens];
         let mut m = f32::NEG_INFINITY;
