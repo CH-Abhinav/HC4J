@@ -2663,4 +2663,217 @@ fn rope_neox_and_interleaved_match_f64_reference() {
     }
 }
 
+#[test]
+fn cast_same_dtype_copy_f32_and_i32_on_gpu() {
+    let Some(_gpu) = gpu() else { return };
+
+    // Non-multiple-of-4 length exercises both vec4 body and scalar tail.
+    let f_in = vec![
+        -3.5f32, 0.0, 1.25, -9.75, 42.125, -0.001, 17.0, 8.5, -1.0, 2.0, -3.0, 4.0, 5.5, -6.5, 7.25, -8.75, 9.5,
+        -10.25, 11.125,
+    ];
+    let id_f_in = upload(&f_in);
+    let id_f_out = hc4j_gpu_alloc(f_in.len());
+    assert_eq!(unsafe { dispatch_cast(id_f_in, id_f_out, f_in.len() as u64, 1, 1) }, 0);
+    assert_eq!(download(id_f_out, f_in.len()), f_in);
+    free(id_f_in);
+    free(id_f_out);
+
+    let i_in = vec![
+        -1000i32, 0, 42, -99, 123456, -777, 1, 2, -3, 4, 5, -6, 7, -8, 9, -10, 11, -12, 13,
+    ];
+    let id_i_in = upload_i32(&i_in);
+    let id_i_out = hc4j_gpu_alloc(i_in.len());
+    assert_eq!(unsafe { dispatch_cast(id_i_in, id_i_out, i_in.len() as u64, 0, 0) }, 0);
+    assert_eq!(download_i32(id_i_out, i_in.len()), i_in);
+    free(id_i_in);
+    free(id_i_out);
+}
+
+#[test]
+fn batched_matmul_multichunk_uniform_slots_do_not_overwrite() {
+    use crate::kernels::linalg::batched::run_batched_matmul_with_chunk_cap;
+
+    let Some(_gpu) = gpu() else { return };
+    let (batch, m, k, n) = (5usize, 4usize, 8usize, 3usize);
+    let mut a = Vec::with_capacity(batch * m * k);
+    let mut b = Vec::with_capacity(batch * k * n);
+    for z in 0..batch {
+        for i in 0..(m * k) {
+            a.push(((z + 1) as f32) * 0.25 + ((i % 7) as f32 - 3.0) * 0.1);
+        }
+        for i in 0..(k * n) {
+            b.push(((z + 1) as f32) * 0.15 - ((i % 5) as f32 - 2.0) * 0.2);
+        }
+    }
+    let id_a = upload(&a);
+    let id_b = upload(&b);
+    let id_out = hc4j_gpu_alloc(batch * m * n);
+
+    let bshape = [batch as u32];
+    let stride_a = [(m * k) as u32];
+    let stride_b = [(k * n) as u32];
+    // Cap Z chunks at 2 so batch_count=5 dispatches chunks [2, 2, 1] at offsets 0, 2, 4 in one stream call.
+    run_batched_matmul_with_chunk_cap(
+        id_a,
+        id_b,
+        id_out,
+        m as u32,
+        n as u32,
+        k as u32,
+        1,
+        &bshape,
+        &stride_a,
+        &stride_b,
+        0,
+        2,
+    )
+    .unwrap();
+
+    let got = download(id_out, batch * m * n);
+    for z in 0..batch {
+        for r in 0..m {
+            for c in 0..n {
+                let mut ref_sum = 0.0f64;
+                for kk in 0..k {
+                    ref_sum += (a[z * m * k + r * k + kk] as f64) * (b[z * k * n + kk * n + c] as f64);
+                }
+                let val = got[z * m * n + r * n + c] as f64;
+                assert!(
+                    (val - ref_sum).abs() <= 1e-4,
+                    "batched chunk z={z} ({r},{c}): got {val}, expected {ref_sum}"
+                );
+            }
+        }
+    }
+    free(id_a);
+    free(id_b);
+    free(id_out);
+}
+
+#[test]
+fn flexible_subgroup_feature_selection_covers_nvidia_amd_and_intel() {
+    use crate::engine::{EngineFeatures, SubgroupVariant};
+
+    let nvidia = EngineFeatures {
+        subgroups: true,
+        shader_f16: true,
+        subgroup_min_size: 32,
+        subgroup_max_size: 32,
+    };
+    assert_eq!(nvidia.supports_fixed_subgroup(), Some(32));
+    assert!(nvidia.supports_general_subgroups());
+    assert_eq!(nvidia.gemv_subgroup_variant(), Some(SubgroupVariant::FixedWave(32)));
+
+    let amd_w64 = EngineFeatures {
+        subgroups: true,
+        shader_f16: true,
+        subgroup_min_size: 64,
+        subgroup_max_size: 64,
+    };
+    assert_eq!(amd_w64.supports_fixed_subgroup(), Some(64));
+    assert!(amd_w64.supports_general_subgroups());
+    assert_eq!(amd_w64.gemv_subgroup_variant(), Some(SubgroupVariant::FixedWave(64)));
+
+    let intel_var = EngineFeatures {
+        subgroups: true,
+        shader_f16: true,
+        subgroup_min_size: 8,
+        subgroup_max_size: 32,
+    };
+    assert_eq!(intel_var.supports_fixed_subgroup(), None);
+    assert!(intel_var.supports_general_subgroups());
+    assert_eq!(intel_var.gemv_subgroup_variant(), Some(SubgroupVariant::HybridWave(32)));
+
+    let off = EngineFeatures {
+        subgroups: false,
+        shader_f16: false,
+        subgroup_min_size: 16,
+        subgroup_max_size: 16,
+    };
+    assert_eq!(off.supports_fixed_subgroup(), None);
+    assert!(!off.supports_general_subgroups());
+    assert_eq!(off.gemv_subgroup_variant(), None);
+}
+
+#[test]
+fn quantized_large_gemv_and_tiled64_prefill_parity() {
+    use crate::kernels::quant::dispatch::run_matmul_f32_quant;
+    use crate::kernels::quant::{QuantType, dequantize_row_cpu, quantize_row_cpu};
+
+    let Some(_gpu) = gpu() else { return };
+
+    for qtype in [QuantType::Q4_0, QuantType::Q8_0, QuantType::Q4_K, QuantType::Q6_K] {
+        let code = qtype as u32;
+        // N = 128, K = 1024 Decode GEMV (even & odd multi-block alignment across 210B/34B/18B blocks)
+        let (n_dec, k_dec) = (128u32, 1024u32);
+        let b_src: Vec<f32> = (0..(n_dec * k_dec) as usize)
+            .map(|i| (((i * 19 + 5) % 89) as f32 - 44.0) * 0.02)
+            .collect();
+        let b_bytes = quantize_row_cpu(qtype, &b_src).unwrap();
+        let mut b_deq = vec![0.0f32; (n_dec * k_dec) as usize];
+        dequantize_row_cpu(qtype, &b_bytes, &mut b_deq).unwrap();
+        let a_dec: Vec<f32> = (0..k_dec as usize)
+            .map(|i| ((i as f32 * 0.073).sin()) * 0.65)
+            .collect();
+
+        let id_a_dec = upload(&a_dec);
+        let id_b_dec = crate::memory::alloc_bytes(b_bytes.len() as u64, false).unwrap();
+        crate::memory::write_bytes(id_b_dec, &b_bytes).unwrap();
+        let id_out_dec = hc4j_gpu_alloc(n_dec as usize);
+        run_matmul_f32_quant(id_a_dec, id_b_dec, id_out_dec, 1, n_dec, k_dec, code).unwrap();
+        let got_dec = download(id_out_dec, n_dec as usize);
+        for row in 0..n_dec as usize {
+            let mut ref_dot = 0.0f64;
+            for col in 0..k_dec as usize {
+                ref_dot += (a_dec[col] as f64) * (b_deq[row * k_dec as usize + col] as f64);
+            }
+            let diff = (got_dec[row] as f64 - ref_dot).abs();
+            assert!(
+                diff <= 1e-3,
+                "{qtype:?} N=128 K=1024 Decode GEMV mismatch row {row}: diff={diff}"
+            );
+        }
+        free(id_a_dec);
+        free(id_b_dec);
+        free(id_out_dec);
+
+        // Multi-tile ragged TILE_64 Prefill GEMM: M=67, N=130, K=512
+        let (m_pre, n_pre, k_pre) = (67u32, 130u32, 512u32);
+        let b_pre_src: Vec<f32> = (0..(n_pre * k_pre) as usize)
+            .map(|i| (((i * 11 + 7) % 67) as f32 - 33.0) * 0.025)
+            .collect();
+        let b_pre_bytes = quantize_row_cpu(qtype, &b_pre_src).unwrap();
+        let mut b_pre_deq = vec![0.0f32; (n_pre * k_pre) as usize];
+        dequantize_row_cpu(qtype, &b_pre_bytes, &mut b_pre_deq).unwrap();
+        let a_pre: Vec<f32> = (0..(m_pre * k_pre) as usize)
+            .map(|i| (((i * 3) % 41) as f32 - 20.0) * 0.025)
+            .collect();
+
+        let id_a_pre = upload(&a_pre);
+        let id_b_pre = crate::memory::alloc_bytes(b_pre_bytes.len() as u64, false).unwrap();
+        crate::memory::write_bytes(id_b_pre, &b_pre_bytes).unwrap();
+        let id_out_pre = hc4j_gpu_alloc((m_pre * n_pre) as usize);
+        run_matmul_f32_quant(id_a_pre, id_b_pre, id_out_pre, m_pre, n_pre, k_pre, code).unwrap();
+        let got_pre = download(id_out_pre, (m_pre * n_pre) as usize);
+        for r in [0usize, 15, 63, 64, 66] {
+            for c in [0usize, 31, 63, 64, 127, 129] {
+                let mut ref_dot = 0.0f64;
+                for kk in 0..k_pre as usize {
+                    ref_dot += (a_pre[r * k_pre as usize + kk] as f64)
+                        * (b_pre_deq[c * k_pre as usize + kk] as f64);
+                }
+                let diff = (got_pre[r * n_pre as usize + c] as f64 - ref_dot).abs();
+                assert!(
+                    diff <= 1e-3,
+                    "{qtype:?} TILE_64 Prefill mismatch at ({r},{c}): diff={diff}"
+                );
+            }
+        }
+        free(id_a_pre);
+        free(id_b_pre);
+        free(id_out_pre);
+    }
+}
+
 

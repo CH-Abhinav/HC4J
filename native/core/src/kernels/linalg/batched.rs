@@ -153,6 +153,69 @@ pub fn run_batched_matmul(
     b_batch_strides: &[u32],
     flags: u32,
 ) -> Hc4jResult<()> {
+    run_batched_matmul_impl(
+        id_a,
+        id_b,
+        id_out,
+        m,
+        n,
+        k,
+        batch_rank,
+        batch_shape,
+        a_batch_strides,
+        b_batch_strides,
+        flags,
+        None,
+    )
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_batched_matmul_with_chunk_cap(
+    id_a: TensorId,
+    id_b: TensorId,
+    id_out: TensorId,
+    m: u32,
+    n: u32,
+    k: u32,
+    batch_rank: u32,
+    batch_shape: &[u32],
+    a_batch_strides: &[u32],
+    b_batch_strides: &[u32],
+    flags: u32,
+    chunk_cap: u32,
+) -> Hc4jResult<()> {
+    run_batched_matmul_impl(
+        id_a,
+        id_b,
+        id_out,
+        m,
+        n,
+        k,
+        batch_rank,
+        batch_shape,
+        a_batch_strides,
+        b_batch_strides,
+        flags,
+        Some(chunk_cap),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_batched_matmul_impl(
+    id_a: TensorId,
+    id_b: TensorId,
+    id_out: TensorId,
+    m: u32,
+    n: u32,
+    k: u32,
+    batch_rank: u32,
+    batch_shape: &[u32],
+    a_batch_strides: &[u32],
+    b_batch_strides: &[u32],
+    flags: u32,
+    chunk_cap_override: Option<u32>,
+) -> Hc4jResult<()> {
     if id_out == id_a || id_out == id_b {
         return Err(Hc4jError::InvalidParam(
             "batched matmul output cannot alias an input buffer",
@@ -199,7 +262,7 @@ pub fn run_batched_matmul(
             }
             expected_stride *= u64::from(batch_shape[i]);
         }
-        if a_is_contiguous {
+        if a_is_contiguous && chunk_cap_override.is_none() {
             let flattened_m = u64::from(batch_count_u32) * u64::from(m);
             if let Ok(flat_m_u32) = u32::try_from(flattened_m) {
                 return run_matmul(id_a, id_b, id_out, flat_m_u32, n, k, flags);
@@ -233,7 +296,6 @@ pub fn run_batched_matmul(
     }
 
     let pipeline = engine.get_or_compile("batched_matmul_tiled16", "main", BATCHED_TILED16_WGSL)?;
-    let layout = pipeline.get_bind_group_layout(0);
     let max_workgroups = engine.limits.max_compute_workgroups_per_dimension;
 
     let col_tiles = n.div_ceil(16);
@@ -242,47 +304,95 @@ pub fn run_batched_matmul(
         return Err(Hc4jError::Unsupported("tile grid exceeds workgroup limits"));
     }
 
-    let trap = ErrorTrap::push(&engine.device);
-    let recorded = engine.stream.record(1, "batched_matmul", |rec| {
-        let mut batch_offset = 0u32;
-        while batch_offset < batch_count_u32 {
-            let chunk = (batch_count_u32 - batch_offset).min(max_workgroups);
-            let dims_block = BatchedMatmulDims {
-                dims: [m, n, k, batch_count_u32],
-                flags: [trans_a, trans_b, batch_rank, batch_offset],
-                batch_shape: shape_padded,
-                a_batch_strides: a_strides_padded,
-                b_batch_strides: b_strides_padded,
-            };
-            let uniform_buf = rec.uniform(bytemuck::bytes_of(&dims_block))?;
-            let bg = engine.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("HC4J Batched Matmul"),
-                layout: &layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: span_a.binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: span_b.binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: span_out.binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 3,
-                        resource: uniform_buf,
-                    },
-                ],
-            });
-            let total_bytes = span_a.size + span_b.size + span_out.size;
-            rec.dispatch(&pipeline, &bg, (col_tiles, row_tiles, chunk), total_bytes);
-            batch_offset += chunk;
-        }
-        Ok(())
-    });
-    let trapped = trap.finish();
-    recorded.and(trapped)
+    dispatch_batched_chunks(
+        engine,
+        &pipeline,
+        resident.spans[0].binding(),
+        resident.spans[1].binding(),
+        resident.spans[2].binding(),
+        resident.spans[0].size + resident.spans[1].size + resident.spans[2].size,
+        [m, n, k, batch_count_u32],
+        [trans_a, trans_b, batch_rank, 0],
+        shape_padded,
+        a_strides_padded,
+        b_strides_padded,
+        (col_tiles, row_tiles),
+        chunk_cap_override.unwrap_or(max_workgroups),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn dispatch_batched_chunks(
+    engine: &crate::engine::GpuEngine,
+    pipeline: &wgpu::ComputePipeline,
+    bind_a: wgpu::BindingResource<'_>,
+    bind_b: wgpu::BindingResource<'_>,
+    bind_out: wgpu::BindingResource<'_>,
+    total_bytes: u64,
+    dims: [u32; 4],
+    flags_base: [u32; 4],
+    batch_shape: [u32; 4],
+    a_batch_strides: [u32; 4],
+    b_batch_strides: [u32; 4],
+    (col_tiles, row_tiles): (u32, u32),
+    chunk_cap: u32,
+) -> Hc4jResult<()> {
+    let layout = pipeline.get_bind_group_layout(0);
+    let batch_count_u32 = dims[3];
+    let z_cap = chunk_cap.max(1);
+    let total_chunks = batch_count_u32.div_ceil(z_cap);
+    // Keep uniform slot requests safely under CommandStream::UNIFORM_SLOTS (1024).
+    const MAX_CHUNKS_PER_RECORD: u32 = 512;
+
+    let mut batch_offset = 0u32;
+    let mut remaining_chunks = total_chunks;
+    while batch_offset < batch_count_u32 {
+        let slots = remaining_chunks.min(MAX_CHUNKS_PER_RECORD);
+        let trap = ErrorTrap::push(&engine.device);
+        let recorded = engine.stream.record(slots, "batched_matmul", |rec| {
+            for _ in 0..slots {
+                if batch_offset >= batch_count_u32 {
+                    break;
+                }
+                let chunk = (batch_count_u32 - batch_offset).min(z_cap);
+                let dims_block = BatchedMatmulDims {
+                    dims,
+                    flags: [flags_base[0], flags_base[1], flags_base[2], batch_offset],
+                    batch_shape,
+                    a_batch_strides,
+                    b_batch_strides,
+                };
+                let uniform_buf = rec.uniform(bytemuck::bytes_of(&dims_block))?;
+                let bg = engine.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("HC4J Batched Matmul"),
+                    layout: &layout,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: bind_a.clone(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: bind_b.clone(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: bind_out.clone(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 3,
+                            resource: uniform_buf,
+                        },
+                    ],
+                });
+                rec.dispatch(pipeline, &bg, (col_tiles, row_tiles, chunk), total_bytes);
+                batch_offset += chunk;
+            }
+            Ok(())
+        });
+        let trapped = trap.finish();
+        recorded.and(trapped)?;
+        remaining_chunks = remaining_chunks.saturating_sub(slots);
+    }
+    Ok(())
 }

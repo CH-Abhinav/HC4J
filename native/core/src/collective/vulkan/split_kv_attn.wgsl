@@ -28,6 +28,25 @@ fn main(
     let h = wid.x;
     let tid = lid.x;
 
+    if (params.num_heads == 0u || params.num_kv_heads == 0u || params.head_dim == 0u || h >= params.num_heads) {
+        return;
+    }
+
+    if (params.local_tokens == 0u) {
+        if (tid == 0u) {
+            out_stats[2u * h] = -3.4028235e38;
+            out_stats[2u * h + 1u] = 0.0;
+        }
+        let num_d_tiles = (params.head_dim + 255u) >> 8u;
+        for (var d_tile: u32 = 0u; d_tile < num_d_tiles; d_tile = d_tile + 1u) {
+            let d = d_tile * 256u + tid;
+            if (d < params.head_dim) {
+                out_o[h * params.head_dim + d] = 0.0;
+            }
+        }
+        return;
+    }
+
     let group_size = params.num_heads / params.num_kv_heads;
     let kv_h = h / group_size;
     let scale = bitcast<f32>(params.scale_bits);

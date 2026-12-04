@@ -10,8 +10,8 @@ pub mod unary;
 
 pub use arithmetic::{BinaryOp, DataType, ELEM_SHADER_TEMPLATE, generate_elem_shader, run_add_f32, run_binary, run_div_f32, run_mul_f32, run_sub_f32};
 pub use cast::{
-    CAST_F16_TO_F32_WGSL, CAST_F32_TO_F16_WGSL, CAST_F32_TO_I32_WGSL, CAST_I32_TO_F32_WGSL, run_cast,
-    run_cast_f16_to_f32, run_cast_f32_to_f16,
+    CAST_F16_TO_F32_WGSL, CAST_F32_TO_F16_WGSL, CAST_F32_TO_I32_WGSL, CAST_I32_TO_F32_WGSL,
+    generate_same_dtype_copy_wgsl, run_cast, run_cast_f16_to_f32, run_cast_f32_to_f16,
 };
 pub use compare_mask::{
     COMPARE_SHADER_TEMPLATE, CompareOp, FUNCTIONAL_BINARY_SHADER_TEMPLATE, WHERE_SHADER_TEMPLATE,

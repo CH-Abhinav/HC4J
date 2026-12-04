@@ -505,6 +505,19 @@ impl CollectiveBackend for VulkanP2pBackend {
         if rank >= self.nodes.len() {
             return Err(Hc4jError::InvalidParam("rank out of range"));
         }
+        if num_heads == 0 || num_kv_heads == 0 || head_dim == 0 {
+            return Err(Hc4jError::InvalidParam(
+                "split_kv_attn requires positive num_heads, num_kv_heads, and head_dim",
+            ));
+        }
+        if !num_heads.is_multiple_of(num_kv_heads) {
+            return Err(Hc4jError::InvalidParam(
+                "split_kv_attn requires num_heads to be divisible by num_kv_heads",
+            ));
+        }
+        if !scale.is_finite() {
+            return Err(Hc4jError::InvalidParam("split_kv_attn scale must be finite"));
+        }
         let node = &self.nodes[rank];
 
         let (raw_q, raw_k, raw_v, raw_o, raw_stats) = {
@@ -1513,6 +1526,56 @@ mod tests {
             for i in 0..num_heads * head_dim {
                 assert!((out_o[i] - ref_o[i]).abs() <= 1e-4, "GQA out_o mismatch at {i}: got {}, exp {}", out_o[i], ref_o[i]);
             }
+
+            backend.free(buf_q).unwrap();
+            backend.free(buf_k).unwrap();
+            backend.free(buf_v).unwrap();
+            backend.free(buf_o).unwrap();
+            backend.free(buf_stats).unwrap();
+        }
+
+        // Test 3: local_tokens == 0 cleanly zeroes out_o and writes (-3.4028235e38, 0.0),
+        // and invalid 0-head / 0-dim inputs return InvalidParam.
+        {
+            let num_heads = 4usize;
+            let num_kv_heads = 2usize;
+            let head_dim = 64usize;
+            let buf_q = backend.alloc(0, (num_heads * head_dim) as u64).unwrap();
+            let buf_k = backend.alloc(0, 1).unwrap();
+            let buf_v = backend.alloc(0, 1).unwrap();
+            let buf_o = backend.alloc(0, (num_heads * head_dim) as u64).unwrap();
+            let buf_stats = backend.alloc(0, (num_heads * 2) as u64).unwrap();
+
+            // Pre-seed garbage in out_o to ensure zeroing happens cleanly.
+            backend.write(buf_o, &vec![999.0f32; num_heads * head_dim]).unwrap();
+            backend
+                .split_kv_attn(
+                    0,
+                    buf_q,
+                    buf_k,
+                    buf_v,
+                    buf_o,
+                    buf_stats,
+                    num_heads as u32,
+                    num_kv_heads as u32,
+                    head_dim as u32,
+                    0,
+                    0.125,
+                )
+                .unwrap();
+            let mut out_o = vec![-1.0f32; num_heads * head_dim];
+            let mut out_stats = vec![0.0f32; num_heads * 2];
+            backend.read(buf_o, &mut out_o).unwrap();
+            backend.read(buf_stats, &mut out_stats).unwrap();
+            assert!(out_o.iter().all(|&v| v == 0.0));
+            for h in 0..num_heads {
+                assert!(out_stats[2 * h] < -1e37);
+                assert_eq!(out_stats[2 * h + 1], 0.0);
+            }
+
+            assert!(backend.split_kv_attn(0, buf_q, buf_k, buf_v, buf_o, buf_stats, 0, 2, 64, 0, 0.125).is_err());
+            assert!(backend.split_kv_attn(0, buf_q, buf_k, buf_v, buf_o, buf_stats, 4, 0, 64, 0, 0.125).is_err());
+            assert!(backend.split_kv_attn(0, buf_q, buf_k, buf_v, buf_o, buf_stats, 4, 2, 0, 0, 0.125).is_err());
 
             backend.free(buf_q).unwrap();
             backend.free(buf_k).unwrap();

@@ -131,7 +131,13 @@ impl LlmRunner {
     /// Runs a prompt batch or single decode token starting at `pos` on GPU,
     /// returning logits `[seq_len, vocab_size]` on GPU.
     pub fn forward_batch(&mut self, tokens: &[u32], pos: usize) -> Hc4jResult<Tensor> {
-        self.forward_batch_internal(tokens, pos, None)
+        self.forward_batch_internal(tokens, pos, false, None)
+    }
+
+    /// Runs batched prompt prefill returning ONLY the final token's logits `[1, vocab_size]` on GPU,
+    /// slicing hidden states before `output_norm` and `lm_head`.
+    pub fn forward_prefill_last(&mut self, tokens: &[u32], pos: usize) -> Hc4jResult<Tensor> {
+        self.forward_batch_internal(tokens, pos, true, None)
     }
 
     /// Runs a single decode step distributing attention KV shards via `Collective` + `RolePlan`.
@@ -142,13 +148,14 @@ impl LlmRunner {
         collective: &Collective,
         plan: &RolePlan,
     ) -> Hc4jResult<Tensor> {
-        self.forward_batch_internal(&[token], pos, Some((collective, plan)))
+        self.forward_batch_internal(&[token], pos, true, Some((collective, plan)))
     }
 
     fn forward_batch_internal(
         &mut self,
         tokens: &[u32],
         pos: usize,
+        last_only: bool,
         collective_ctx: Option<(&Collective, &RolePlan)>,
     ) -> Hc4jResult<Tensor> {
         let seq_len = tokens.len();
@@ -160,19 +167,8 @@ impl LlmRunner {
             return Err(Hc4jError::InvalidParam("sequence exceeds max_seq_len KV cache capacity"));
         }
 
-        // Batch GPU command submissions on single-token decode for minimal DX12/Vulkan submit overhead.
-        let _batch_guard = if seq_len == 1 && collective_ctx.is_none() {
-            Some(self.engine.open_batch()?)
-        } else {
-            None
-        };
-
         let i32_tokens: Vec<i32> = tokens.iter().map(|&t| t as i32).collect();
         let token_ids = Tensor::from_i32(&i32_tokens, &[seq_len])?;
-        let mut x = self.weights.token_embd.embedding(&token_ids)?; // [S, hidden]
-        if (self.config.embed_scale - 1.0).abs() > 1e-6 {
-            x = x.mul_scalar(self.config.embed_scale)?;
-        }
 
         let need_global_mask = seq_len > 1;
         let global_mask = if need_global_mask {
@@ -200,6 +196,18 @@ impl LlmRunner {
         } else {
             None
         };
+
+        // Batch ALL GPU compute dispatches (both Prefill and single-token Decode) into one stream window.
+        let _batch_guard = if collective_ctx.is_none() {
+            Some(self.engine.open_batch()?)
+        } else {
+            None
+        };
+
+        let mut x = self.weights.token_embd.embedding(&token_ids)?; // [S, hidden]
+        if (self.config.embed_scale - 1.0).abs() > 1e-6 {
+            x = x.mul_scalar(self.config.embed_scale)?;
+        }
 
         let q_dim = self.config.num_attention_heads * self.config.head_dim;
         let attn_scale = 1.0f32 / (self.config.head_dim as f32).sqrt();
@@ -345,8 +353,14 @@ impl LlmRunner {
 
         self.cur_pos = total_len;
 
-        // 7. Final RMSNorm + LM head + optional final logit softcap
-        let norm_out = Nn::rms_norm(&x, Some(&self.weights.output_norm), self.config.rms_norm_eps)?;
+        // 7. Slice last token BEFORE Final RMSNorm & LM head when only next-token logits are needed
+        let x_for_head = if last_only && seq_len > 1 {
+            x.slice_ranges(&[(seq_len - 1, seq_len), (0, self.config.hidden_size)])?
+                .contiguous()?
+        } else {
+            x
+        };
+        let norm_out = Nn::rms_norm(&x_for_head, Some(&self.weights.output_norm), self.config.rms_norm_eps)?;
         let mut logits = self.weights.lm_head().linear_transposed(&norm_out, None)?;
         if let Some(cap) = self.config.final_logit_softcap
             && cap > 0.0
@@ -577,15 +591,12 @@ impl LlmRunner {
             }
         }
 
-        let ranks = cfg.distributed_ranks.unwrap_or(1).max(1);
-        let collective = if cfg.enable_auto_morph || cfg.distributed_ranks.is_some() {
-            Collective::open(ranks).ok()
-        } else {
-            None
-        };
+        let dist_ranks = cfg.distributed_ranks.filter(|&r| r > 1);
+        let collective = dist_ranks.and_then(|ranks| Collective::open(ranks).ok());
 
         let mut morph_trace = Vec::new();
         let (prefill_regime, decode_regime, reclaimed_kv_gpus, decode_plan) = if let Some(ref coll) = collective
+            && let Some(ranks) = dist_ranks
             && let Ok(profiles) = coll.device_profiles()
             && let Ok(links) = coll.links()
         {
@@ -632,7 +643,7 @@ impl LlmRunner {
         };
 
         let t_prefill = Instant::now();
-        let prefill_logits = self.forward_batch(prompt_tokens, 0)?;
+        let prefill_logits = self.forward_prefill_last(prompt_tokens, 0)?;
         self.engine.synchronize()?;
         let prefill_ms = t_prefill.elapsed().as_secs_f64() * 1000.0;
 

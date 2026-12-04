@@ -250,6 +250,32 @@ fn fetch_hf_repo_files(owner: &str, repo: &str) -> Result<Vec<String>, String> {
     Ok(out)
 }
 
+fn build_download_args(part: &str, url: &str, token: Option<&str>, resume: bool) -> Vec<String> {
+    let mut args = vec!["-fL".to_owned()];
+    if resume {
+        args.push("-C".to_owned());
+        args.push("-".to_owned());
+    }
+    args.extend([
+        "--progress-bar".to_owned(),
+        "-o".to_owned(),
+        part.to_owned(),
+        url.to_owned(),
+    ]);
+    if let Some(tok) = token.map(str::trim).filter(|t| !t.is_empty()) {
+        args.push("-H".to_owned());
+        args.push(format!("Authorization: Bearer {tok}"));
+    }
+    args
+}
+
+fn run_curl_download(args: &[String]) -> Result<std::process::Output, String> {
+    Command::new(curl_bin())
+        .args(args)
+        .output()
+        .map_err(|e| format!("failed invoking `{}`: {e}", curl_bin()))
+}
+
 fn download_hf_file(owner: &str, repo: &str, filename: &str, dst: &Path) -> Result<(), String> {
     if let Some(parent) = dst.parent() {
         fs::create_dir_all(parent)
@@ -257,24 +283,46 @@ fn download_hf_file(owner: &str, repo: &str, filename: &str, dst: &Path) -> Resu
     }
     let url = format!("https://huggingface.co/{owner}/{repo}/resolve/main/{filename}");
     let part = dst.with_extension("part");
-    eprintln!("[hc4x] downloading {url} -> {}", dst.display());
+    let had_part = part.exists();
+    eprintln!(
+        "[hc4x] {} {url} -> {}",
+        if had_part { "resuming" } else { "downloading" },
+        dst.display()
+    );
 
-    let mut cmd = Command::new(curl_bin());
+    let token = env::var("HF_TOKEN").ok();
     let part_str = part.to_string_lossy().into_owned();
-    cmd.args(["-fL", "--progress-bar", "-o", &part_str, &url]);
-    if let Ok(tok) = env::var("HF_TOKEN")
-        && !tok.trim().is_empty()
-    {
-        cmd.args(["-H", &format!("Authorization: Bearer {}", tok.trim())]);
+    let resume_args = build_download_args(&part_str, &url, token.as_deref(), true);
+    let output = run_curl_download(&resume_args)?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let resume_conflict = had_part
+            && (stderr.contains("416")
+                || stderr.contains("byte range")
+                || output.status.code() == Some(33));
+        if resume_conflict {
+            eprintln!("[hc4x] resume rejected ({}); restarting from byte 0", stderr.trim());
+            let _ = fs::remove_file(&part);
+            let fresh_args = build_download_args(&part_str, &url, token.as_deref(), false);
+            let retry = run_curl_download(&fresh_args)?;
+            if !retry.status.success() {
+                let retry_err = String::from_utf8_lossy(&retry.stderr);
+                return Err(format!(
+                    "download failed for {url} ({}): {}",
+                    retry.status,
+                    retry_err.trim()
+                ));
+            }
+        } else {
+            return Err(format!(
+                "download failed for {url} ({}): {}",
+                output.status,
+                stderr.trim()
+            ));
+        }
     }
-    let status = cmd.status().map_err(|e| {
-        let _ = fs::remove_file(&part);
-        format!("failed invoking `{}`: {e}", curl_bin())
-    })?;
-    if !status.success() {
-        let _ = fs::remove_file(&part);
-        return Err(format!("download failed for {url} (exit {status})"));
-    }
+
     fs::rename(&part, dst).map_err(|e| {
         let _ = fs::remove_file(&part);
         format!("failed moving {} -> {}: {e}", part.display(), dst.display())
@@ -348,5 +396,15 @@ mod tests {
 
         let no_gguf = vec!["config.json".into(), "model.safetensors".into()];
         assert_eq!(select_preferred_gguf_file(&no_gguf), None);
+    }
+
+    #[test]
+    fn curl_download_args_include_resume_flag() {
+        let resume_args = build_download_args("out.part", "https://example.com/m.gguf", Some("tok"), true);
+        assert!(resume_args.windows(2).any(|w| w == ["-C", "-"]));
+        assert!(resume_args.windows(2).any(|w| w == ["-H", "Authorization: Bearer tok"]));
+
+        let fresh_args = build_download_args("out.part", "https://example.com/m.gguf", None, false);
+        assert!(!fresh_args.iter().any(|a| a == "-C"));
     }
 }

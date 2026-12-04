@@ -138,6 +138,45 @@ fn main(
 }
 "#;
 
+/// Generates a bit-preserving same-dtype elementwise copy WGSL shader (`f32->f32` or `i32->i32`).
+pub fn generate_same_dtype_copy_wgsl(dtype: DataType) -> String {
+    let ty = dtype.wgsl_scalar();
+    format!(
+        r#"struct Dims {{
+    params: vec4<u32>,
+}}
+@group(0) @binding(0) var<storage, read_write> src: array<{ty}>;
+@group(0) @binding(1) var<storage, read_write> dst: array<{ty}>;
+@group(0) @binding(2) var<uniform> dims: Dims;
+
+@compute @workgroup_size(256)
+fn main(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(num_workgroups) nwg: vec3<u32>,
+) {{
+    let tid = gid.x + gid.y * (nwg.x * 256u);
+    let length = dims.params.x;
+    let base = tid << 2u;
+    if (base >= length) {{ return; }}
+    if (base + 3u < length) {{
+        dst[base] = src[base];
+        dst[base + 1u] = src[base + 1u];
+        dst[base + 2u] = src[base + 2u];
+        dst[base + 3u] = src[base + 3u];
+    }} else {{
+        dst[base] = src[base];
+        if (base + 1u < length) {{
+            dst[base + 1u] = src[base + 1u];
+            if (base + 2u < length) {{
+                dst[base + 2u] = src[base + 2u];
+            }}
+        }}
+    }}
+}}
+"#
+    )
+}
+
 /// Converts tensor elements between `f32` and `i32` (or copies when identical).
 pub fn run_cast(id_src: TensorId, id_out: TensorId, length: u64, src_dtype: u32, dst_dtype: u32) -> Hc4jResult<()> {
     let _ = u32::try_from(length).map_err(|_| Hc4jError::InvalidParam("length exceeds u32"))?;
@@ -145,11 +184,12 @@ pub fn run_cast(id_src: TensorId, id_out: TensorId, length: u64, src_dtype: u32,
     let dst_dt = DataType::from_u32(dst_dtype).ok_or(Hc4jError::InvalidParam("invalid dst_dtype"))?;
 
     if src_dt == dst_dt {
-        let pipeline = get_engine()?.get_or_compile(
-            "cast_copy",
-            "main",
-            CAST_I32_TO_F32_WGSL.replace("f32(src", "src").as_str(),
-        )?;
+        let name = match src_dt {
+            DataType::F32 => "cast_copy_f32",
+            DataType::I32 => "cast_copy_i32",
+        };
+        let wgsl = generate_same_dtype_copy_wgsl(src_dt);
+        let pipeline = get_engine()?.get_or_compile(name, "main", &wgsl)?;
         return run_contiguous(
             &pipeline,
             &|len| bytemuck::bytes_of(&[len, 0u32, 0u32, 0u32]).to_vec(),

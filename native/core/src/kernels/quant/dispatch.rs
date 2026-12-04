@@ -4,7 +4,7 @@
 
 use std::sync::OnceLock;
 
-use crate::engine::ErrorTrap;
+use crate::engine::{ErrorTrap, SubgroupVariant};
 use crate::engine::error::{Hc4jError, Hc4jResult};
 use crate::kernels::elementwise::{grid_2d, grid_for_threads};
 use crate::kernels::linalg::matmul::dispatch::{bind_group, tiled_grid};
@@ -12,7 +12,7 @@ use crate::kernels::reduce::params_bytes;
 use crate::memory::{TensorId, manager};
 
 use super::shaders::{
-    dequantize_f32_wgsl, embedding_quant_wgsl, gemm_tiled16_quant_wgsl, gemv_quant_wgsl,
+    dequantize_f32_wgsl, embedding_quant_wgsl, gemm_tiled64_quant_wgsl, gemv_quant_variant_wgsl,
 };
 use super::types::QuantType;
 
@@ -211,13 +211,31 @@ fn run_matmul_f32_quant_impl(
         OnceLock::new(),
         OnceLock::new(),
     ];
-    static GEMV_SG: [OnceLock<String>; 4] = [
+    static GEMV_SG32: [OnceLock<String>; 4] = [
         OnceLock::new(),
         OnceLock::new(),
         OnceLock::new(),
         OnceLock::new(),
     ];
-    static GEMM_TILED16: [OnceLock<String>; 4] = [
+    static GEMV_SG64: [OnceLock<String>; 4] = [
+        OnceLock::new(),
+        OnceLock::new(),
+        OnceLock::new(),
+        OnceLock::new(),
+    ];
+    static GEMV_SGH32: [OnceLock<String>; 4] = [
+        OnceLock::new(),
+        OnceLock::new(),
+        OnceLock::new(),
+        OnceLock::new(),
+    ];
+    static GEMV_SGH64: [OnceLock<String>; 4] = [
+        OnceLock::new(),
+        OnceLock::new(),
+        OnceLock::new(),
+        OnceLock::new(),
+    ];
+    static GEMM_TILED64: [OnceLock<String>; 4] = [
         OnceLock::new(),
         OnceLock::new(),
         OnceLock::new(),
@@ -226,25 +244,40 @@ fn run_matmul_f32_quant_impl(
 
     let idx = qtype_index(qtype);
     let tag = qtype_tag(qtype);
-    let use_sg = !force_portable
-        && engine.features.subgroups
-        && engine.features.subgroup_min_size == 32
-        && engine.features.subgroup_max_size == 32;
+    let sg_variant = if force_portable {
+        None
+    } else {
+        engine.features.gemv_subgroup_variant()
+    };
 
     let (pipeline_name, wgsl, grid) = if m == 1 {
-        let n_wg = n.div_ceil(8);
+        let rows_per_wg = sg_variant.map_or(8, |v| 256 / v.lanes_per_row());
+        let n_wg = n.div_ceil(rows_per_wg);
         let (gx, gy) = grid_2d(n_wg, engine.limits.max_compute_workgroups_per_dimension);
-        if use_sg {
-            let src = GEMV_SG[idx].get_or_init(|| gemv_quant_wgsl(qtype, true));
-            (format!("matmul_f32_{tag}_gemv_sg"), src.as_str(), (gx, gy, 1))
-        } else {
-            let src = GEMV_PORTABLE[idx].get_or_init(|| gemv_quant_wgsl(qtype, false));
-            (format!("matmul_f32_{tag}_gemv"), src.as_str(), (gx, gy, 1))
+        match sg_variant {
+            Some(v) => {
+                let cache = match v {
+                    SubgroupVariant::FixedWave(64) => &GEMV_SG64[idx],
+                    SubgroupVariant::FixedWave(_) => &GEMV_SG32[idx],
+                    SubgroupVariant::HybridWave(64) => &GEMV_SGH64[idx],
+                    SubgroupVariant::HybridWave(_) => &GEMV_SGH32[idx],
+                };
+                let src = cache.get_or_init(|| gemv_quant_variant_wgsl(qtype, Some(v)));
+                (
+                    format!("matmul_f32_{tag}_gemv_{}", v.tag()),
+                    src.as_str(),
+                    (gx, gy, 1),
+                )
+            }
+            None => {
+                let src = GEMV_PORTABLE[idx].get_or_init(|| gemv_quant_variant_wgsl(qtype, None));
+                (format!("matmul_f32_{tag}_gemv_u32"), src.as_str(), (gx, gy, 1))
+            }
         }
     } else {
-        let src = GEMM_TILED16[idx].get_or_init(|| gemm_tiled16_quant_wgsl(qtype));
-        let grid = tiled_grid(engine, n.div_ceil(16), m.div_ceil(16))?;
-        (format!("matmul_f32_{tag}_tiled16"), src.as_str(), grid)
+        let src = GEMM_TILED64[idx].get_or_init(|| gemm_tiled64_quant_wgsl(qtype));
+        let grid = tiled_grid(engine, n.div_ceil(64), m.div_ceil(64))?;
+        (format!("matmul_f32_{tag}_tiled64"), src.as_str(), grid)
     };
 
     let pipeline = engine.get_or_compile(&pipeline_name, "main", wgsl)?;

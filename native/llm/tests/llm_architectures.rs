@@ -1250,3 +1250,84 @@ fn live_local_models_smollm2_and_qwen25_smoke() {
         println!("[LIVE SMOKE] skipped: tools/models/smollm2-135m and qwen2.5-0.5b not found on disk");
     }
 }
+
+#[test]
+fn prefill_last_s8_batched_and_sliced_matches_f64_reference() {
+    let mut path = std::env::temp_dir();
+    path.push("hc4x_test_prefill_last_s8.gguf");
+
+    let (embd_bytes, embd_f64) = make_deterministic_q6_k(VOCAB, HIDDEN, 9100);
+    let (norm_f32, norm_f64) = make_deterministic_vec_f32(HIDDEN, 1.0, 0.1, 9200);
+    let synth_layers: Vec<_> = (0..LAYERS)
+        .map(|l| build_synth_layer_quant(9300 + (l as u64) * 100))
+        .collect();
+
+    let mut w = GgufWriter::new();
+    w.set_metadata("general.architecture", GgufValue::String("qwen2".into()));
+    w.set_metadata("qwen2.vocab_size", GgufValue::U32(VOCAB as u32));
+    w.set_metadata("qwen2.embedding_length", GgufValue::U32(HIDDEN as u32));
+    w.set_metadata("qwen2.feed_forward_length", GgufValue::U32(INTER as u32));
+    w.set_metadata("qwen2.block_count", GgufValue::U32(LAYERS as u32));
+    w.set_metadata("qwen2.attention.head_count", GgufValue::U32(HEADS as u32));
+    w.set_metadata("qwen2.attention.head_count_kv", GgufValue::U32(KV_HEADS as u32));
+    w.set_metadata("qwen2.attention.key_length", GgufValue::U32(HEAD_DIM as u32));
+    w.set_metadata("qwen2.attention.layer_norm_rms_epsilon", GgufValue::F32(EPS));
+    w.set_metadata("qwen2.rope.freq_base", GgufValue::F32(100_000.0));
+    w.set_metadata("qwen2.context_length", GgufValue::U32(64));
+    write_simple_gpt2_gguf_tokenizer(&mut w);
+    w.add_quantized("token_embd.weight", &[VOCAB, HIDDEN], QuantType::Q6_K, embd_bytes).unwrap();
+    w.add_f32("output_norm.weight", &[HIDDEN], &norm_f32).unwrap();
+    for (l, lw) in synth_layers.iter().enumerate() {
+        w.add_f32(format!("blk.{l}.attn_norm.weight"), &[HIDDEN], &lw.attn_norm_f32).unwrap();
+        w.add_quantized(format!("blk.{l}.attn_q.weight"), &[HIDDEN, HIDDEN], QuantType::Q4_K, lw.q_bytes.clone()).unwrap();
+        w.add_quantized(format!("blk.{l}.attn_k.weight"), &[KV_HEADS * HEAD_DIM, HIDDEN], QuantType::Q4_K, lw.k_bytes.clone()).unwrap();
+        w.add_quantized(format!("blk.{l}.attn_v.weight"), &[KV_HEADS * HEAD_DIM, HIDDEN], QuantType::Q4_K, lw.v_bytes.clone()).unwrap();
+        w.add_quantized(format!("blk.{l}.attn_output.weight"), &[HIDDEN, HIDDEN], QuantType::Q4_K, lw.o_bytes.clone()).unwrap();
+        w.add_f32(format!("blk.{l}.ffn_norm.weight"), &[HIDDEN], &lw.ffn_norm_f32).unwrap();
+        w.add_quantized(format!("blk.{l}.ffn_gate.weight"), &[INTER, HIDDEN], QuantType::Q4_K, lw.gate_bytes.clone()).unwrap();
+        w.add_quantized(format!("blk.{l}.ffn_up.weight"), &[INTER, HIDDEN], QuantType::Q4_K, lw.up_bytes.clone()).unwrap();
+        w.add_quantized(format!("blk.{l}.ffn_down.weight"), &[HIDDEN, INTER], QuantType::Q4_K, lw.down_bytes.clone()).unwrap();
+    }
+    w.write_to_file(&path).unwrap();
+
+    let model = Model::load(&path).unwrap();
+    let cfg = model.config.clone();
+    let (mut runner, _, _) = model.into_runner(64).unwrap();
+    let seq8 = [1u32, 4, 7, 11, 15, 19, 23, 27];
+    let last_logits = runner.forward_prefill_last(&seq8, 0).unwrap();
+    assert_eq!(last_logits.shape(), &[1, VOCAB]);
+    let last_vec = last_logits.to_f32_vec().unwrap();
+
+    let ref_layers: Vec<RefLayer<'_>> = synth_layers
+        .iter()
+        .map(|lw| RefLayer {
+            attn_norm: &lw.attn_norm_f64,
+            post_attn_norm: None,
+            q_proj: &lw.q_f64,
+            k_proj: &lw.k_f64,
+            v_proj: &lw.v_f64,
+            o_proj: &lw.o_f64,
+            q_bias: None,
+            k_bias: None,
+            v_bias: None,
+            q_norm: None,
+            k_norm: None,
+            ffn_norm: &lw.ffn_norm_f64,
+            post_ffn_norm: None,
+            gate_proj: &lw.gate_f64,
+            up_proj: &lw.up_f64,
+            down_proj: &lw.down_f64,
+        })
+        .collect();
+    let ref_all = ref_transformer_forward_all(&cfg, &embd_f64, &norm_f64, &embd_f64, &ref_layers, &seq8);
+    let max_last_diff = last_vec
+        .iter()
+        .zip(&ref_all[7])
+        .map(|(a, b)| ((*a as f64) - *b).abs())
+        .fold(0.0f64, f64::max);
+    assert!(
+        max_last_diff <= 1e-2,
+        "forward_prefill_last (S=8) parity failed: max_diff={max_last_diff}"
+    );
+    let _ = fs::remove_file(&path);
+}

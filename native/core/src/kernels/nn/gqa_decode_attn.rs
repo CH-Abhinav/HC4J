@@ -60,92 +60,70 @@ fn main(
     }
     workgroupBarrier();
 
-    // Pass 1: Online max & sum-exp across 0..total_len
-    var m_local = -3.402823e38;
-    var l_local = 0.0;
-    for (var t = tid; t < total_len; t = t + 256u) {
-        let k_base = (kv_h * max_seq_len + t) * head_dim;
-        var dot_val = 0.0;
-        if (head_dim <= 256u) {
-            for (var d = 0u; d < head_dim; d = d + 1u) {
-                dot_val = fma(sq[d], K_CACHE[k_base + d], dot_val);
-            }
-        } else {
-            for (var d = 0u; d < head_dim; d = d + 1u) {
-                dot_val = fma(Q[q_base + d], K_CACHE[k_base + d], dot_val);
-            }
-        }
-        let score = dot_val * scale;
-        if (l_local == 0.0) {
-            m_local = score;
-            l_local = 1.0;
-        } else {
-            let m_new = max(m_local, score);
-            l_local = l_local * exp(m_local - m_new) + exp(score - m_new);
-            m_local = m_new;
-        }
-    }
-
-    sm[tid] = m_local;
-    sl[tid] = l_local;
-    workgroupBarrier();
-
-    for (var s = 128u; s > 0u; s = s >> 1u) {
-        if (tid < s) {
-            let m1 = sm[tid];
-            let l1 = sl[tid];
-            let m2 = sm[tid + s];
-            let l2 = sl[tid + s];
-            if (l2 > 0.0) {
-                if (l1 == 0.0) {
-                    sm[tid] = m2;
-                    sl[tid] = l2;
-                } else {
-                    let m_new = max(m1, m2);
-                    sl[tid] = l1 * exp(m1 - m_new) + l2 * exp(m2 - m_new);
-                    sm[tid] = m_new;
-                }
-            }
-        }
-        workgroupBarrier();
-    }
-    let m_h = sm[0];
-    let l_h = max(sl[0], 1e-30);
-
-    // Pass 2: Tiled normalized weight * V accumulation (256 tokens per tile)
-    var sum_v = 0.0;
+    // Single-pass online softmax (FlashDecoding): reads K_CACHE and computes Q·K ONCE per token.
+    var m_running = -3.402823e38;
+    var l_running = 0.0;
+    var acc_v = 0.0;
     let v_head_base = kv_h * max_seq_len * head_dim;
+
     for (var t0 = 0u; t0 < total_len; t0 = t0 + 256u) {
         let t = t0 + tid;
-        var w_t = 0.0;
+        var score = -3.402823e38;
         if (t < total_len) {
             let k_base = (kv_h * max_seq_len + t) * head_dim;
             var dot_val = 0.0;
             if (head_dim <= 256u) {
-                for (var dd = 0u; dd < head_dim; dd = dd + 1u) {
-                    dot_val = fma(sq[dd], K_CACHE[k_base + dd], dot_val);
+                for (var d = 0u; d < head_dim; d = d + 1u) {
+                    dot_val = fma(sq[d], K_CACHE[k_base + d], dot_val);
                 }
             } else {
-                for (var dd = 0u; dd < head_dim; dd = dd + 1u) {
-                    dot_val = fma(Q[q_base + dd], K_CACHE[k_base + dd], dot_val);
+                for (var d = 0u; d < head_dim; d = d + 1u) {
+                    dot_val = fma(Q[q_base + d], K_CACHE[k_base + d], dot_val);
                 }
             }
-            w_t = exp(dot_val * scale - m_h) / l_h;
+            score = dot_val * scale;
         }
-        weights[tid] = w_t;
+        weights[tid] = score;
+        sm[tid] = score;
         workgroupBarrier();
+
+        for (var s = 128u; s > 0u; s = s >> 1u) {
+            if (tid < s) {
+                sm[tid] = max(sm[tid], sm[tid + s]);
+            }
+            workgroupBarrier();
+        }
+        let m_tile = sm[0];
+        let m_new = select(m_tile, max(m_running, m_tile), t0 > 0u);
+        let alpha = select(0.0, exp(m_running - m_new), t0 > 0u);
+
+        let w = select(0.0, exp(weights[tid] - m_new), t < total_len);
+        weights[tid] = w;
+        sl[tid] = w;
+        workgroupBarrier();
+
+        for (var s = 128u; s > 0u; s = s >> 1u) {
+            if (tid < s) {
+                sl[tid] = sl[tid] + sl[tid + s];
+            }
+            workgroupBarrier();
+        }
+        let l_tile = sl[0];
+        l_running = l_running * alpha + l_tile;
+        m_running = m_new;
 
         let count = min(256u, total_len - t0);
         if (head_dim <= 256u) {
+            acc_v = acc_v * alpha;
             if (tid < head_dim) {
                 let v_col_base = v_head_base + tid;
                 for (var j = 0u; j < count; j = j + 1u) {
-                    sum_v = fma(weights[j], V_CACHE[v_col_base + (t0 + j) * head_dim], sum_v);
+                    acc_v = fma(weights[j], V_CACHE[v_col_base + (t0 + j) * head_dim], acc_v);
                 }
             }
         } else {
             for (var d = tid; d < head_dim; d = d + 256u) {
-                var acc = select(0.0, OUT[q_base + d], t0 > 0u);
+                var acc = select(0.0, OUT[q_base + d] * alpha, t0 > 0u);
                 let v_col_base = v_head_base + d;
                 for (var j = 0u; j < count; j = j + 1u) {
                     acc = fma(weights[j], V_CACHE[v_col_base + (t0 + j) * head_dim], acc);
@@ -156,8 +134,15 @@ fn main(
         workgroupBarrier();
     }
 
-    if (head_dim <= 256u && tid < head_dim) {
-        OUT[q_base + tid] = sum_v;
+    let inv_l = 1.0 / max(l_running, 1e-30);
+    if (head_dim <= 256u) {
+        if (tid < head_dim) {
+            OUT[q_base + tid] = acc_v * inv_l;
+        }
+    } else {
+        for (var d = tid; d < head_dim; d = d + 256u) {
+            OUT[q_base + d] = OUT[q_base + d] * inv_l;
+        }
     }
 }
 "#;

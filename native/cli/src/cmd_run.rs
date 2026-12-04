@@ -46,7 +46,7 @@ pub fn build_prompt_tokens(
 
 pub fn resolve_distributed_ranks(arg: Option<u32>) -> Option<u32> {
     match arg {
-        None => None,
+        None | Some(1) => None,
         Some(0) => {
             let detected = Collective::open(1)
                 .and_then(|c| c.device_profiles())
@@ -54,7 +54,7 @@ pub fn resolve_distributed_ranks(arg: Option<u32>) -> Option<u32> {
                 .unwrap_or(1);
             Some(detected.max(2))
         }
-        Some(n) => Some(n.max(1)),
+        Some(n) => Some(n),
     }
 }
 

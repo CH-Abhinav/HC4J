@@ -3,7 +3,7 @@
 use std::fmt::Write as _;
 use std::sync::OnceLock;
 
-use crate::engine::ErrorTrap;
+use crate::engine::{ErrorTrap, SubgroupVariant};
 use crate::engine::error::{Hc4jError, Hc4jResult};
 use crate::kernels::elementwise::grid_2d;
 use crate::kernels::linalg::matmul::dispatch::{bind_group, tiled_grid};
@@ -129,6 +129,119 @@ fn main(
     }
 }
 "#;
+
+/// Generates a subgroup-accelerated `f32 x f16^T` `vec4` GEMV shader supporting
+/// fixed wave32 (`FixedWave(32)`), fixed wave64 (`FixedWave(64)`), and variable/sub-row
+/// subgroups (`HybridWave(32 | 64)`, e.g. Intel Arc `8..32`).
+pub fn f16_gemv_vec4_sg_wgsl(variant: SubgroupVariant) -> String {
+    let lanes = variant.lanes_per_row();
+    let rows_per_wg = 256 / lanes;
+    let body = match variant {
+        SubgroupVariant::FixedWave(_) => format!(
+            r#"@compute @workgroup_size(256)
+fn main(
+    @builtin(workgroup_id) wid: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+    @builtin(num_workgroups) nwg: vec3<u32>,
+    @builtin(subgroup_invocation_id) sg_lane: u32,
+) {{
+    let N = p.params.y;
+    let K = p.params.z;
+    let wg_idx = wid.x + wid.y * nwg.x;
+    let local_row = lid.x / {lanes}u;
+    let lane = lid.x % {lanes}u;
+    let row = wg_idx * {rows_per_wg}u + local_row;
+    let k_octs = K >> 3u;
+
+    var sum = 0.0;
+    if (row < N) {{
+        let b_base = row * k_octs;
+        for (var k8 = lane; k8 < k_octs; k8 = k8 + {lanes}u) {{
+            let w = B_f16[b_base + k8];
+            let a_lo = A[k8 * 2u];
+            let a_hi = A[k8 * 2u + 1u];
+            let w0 = unpack2x16float(w.x);
+            let w1 = unpack2x16float(w.y);
+            let w2 = unpack2x16float(w.z);
+            let w3 = unpack2x16float(w.w);
+            let w_lo = vec4<f32>(w0.x, w0.y, w1.x, w1.y);
+            let w_hi = vec4<f32>(w2.x, w2.y, w3.x, w3.y);
+            sum = sum + dot(a_lo, w_lo) + dot(a_hi, w_hi);
+        }}
+    }}
+    let total = subgroupAdd(sum);
+    if (sg_lane == 0u && row < N) {{
+        OUT[row] = total;
+    }}
+}}
+"#
+        ),
+        SubgroupVariant::HybridWave(_) => format!(
+            r#"var<workgroup> smem: array<f32, 128>;
+
+@compute @workgroup_size(256)
+fn main(
+    @builtin(workgroup_id) wid: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+    @builtin(num_workgroups) nwg: vec3<u32>,
+    @builtin(subgroup_size) sg_size: u32,
+    @builtin(subgroup_invocation_id) sg_lane: u32,
+) {{
+    let N = p.params.y;
+    let K = p.params.z;
+    let wg_idx = wid.x + wid.y * nwg.x;
+    let local_row = lid.x / {lanes}u;
+    let lane = lid.x % {lanes}u;
+    let row = wg_idx * {rows_per_wg}u + local_row;
+    let k_octs = K >> 3u;
+
+    var sum = 0.0;
+    if (row < N) {{
+        let b_base = row * k_octs;
+        for (var k8 = lane; k8 < k_octs; k8 = k8 + {lanes}u) {{
+            let w = B_f16[b_base + k8];
+            let a_lo = A[k8 * 2u];
+            let a_hi = A[k8 * 2u + 1u];
+            let w0 = unpack2x16float(w.x);
+            let w1 = unpack2x16float(w.y);
+            let w2 = unpack2x16float(w.z);
+            let w3 = unpack2x16float(w.w);
+            let w_lo = vec4<f32>(w0.x, w0.y, w1.x, w1.y);
+            let w_hi = vec4<f32>(w2.x, w2.y, w3.x, w3.y);
+            sum = sum + dot(a_lo, w_lo) + dot(a_hi, w_hi);
+        }}
+    }}
+    let sg_sum = subgroupAdd(sum);
+    if (sg_lane == 0u) {{
+        smem[local_row * 16u + (lane / sg_size)] = sg_sum;
+    }}
+    workgroupBarrier();
+    if (lane == 0u && row < N) {{
+        let subs = max(1u, {lanes}u / sg_size);
+        var total = 0.0;
+        let base_smem = local_row * 16u;
+        for (var si = 0u; si < subs; si = si + 1u) {{
+            total = total + smem[base_smem + si];
+        }}
+        OUT[row] = total;
+    }}
+}}
+"#
+        ),
+    };
+    format!(
+        r#"struct Params {{
+    params: vec4<u32>,
+}}
+
+@group(0) @binding(0) var<storage, read_write> A: array<vec4<f32>>;
+@group(0) @binding(1) var<storage, read_write> B_f16: array<vec4<u32>>;
+@group(0) @binding(2) var<storage, read_write> OUT: array<f32>;
+@group(0) @binding(3) var<uniform> p: Params;
+
+{body}"#
+    )
+}
 
 pub const MATMUL_F32_F16_GEMV_TRANS_B_VEC4_SG_WGSL: &str = r#"
 struct Params {
@@ -403,23 +516,48 @@ pub fn run_matmul_f32_f16(
     let trans_b = (flags & FLAG_TRANS_B) != 0;
     let use_gemv = m == 1 && trans_b && k.is_multiple_of(2);
     let use_vec4 = use_gemv && k.is_multiple_of(8);
-    let use_sg = use_vec4
-        && engine.features.subgroups
-        && engine.features.subgroup_min_size == 32
-        && engine.features.subgroup_max_size == 32;
+    let sg_variant = if use_vec4 {
+        engine.features.gemv_subgroup_variant()
+    } else {
+        None
+    };
 
     static REG64_WGSL: OnceLock<String> = OnceLock::new();
     static REG128_WGSL: OnceLock<String> = OnceLock::new();
+    static SG_WGSL_CACHE: [OnceLock<String>; 4] = [
+        OnceLock::new(),
+        OnceLock::new(),
+        OnceLock::new(),
+        OnceLock::new(),
+    ];
 
     let (pipeline_name, shader_source, grid, uniform_params) = if use_gemv {
-        let n_wg = n.div_ceil(8);
+        let rows_per_wg = sg_variant.map_or(8, |v| 256 / v.lanes_per_row());
+        let n_wg = n.div_ceil(rows_per_wg);
         let (gx, gy) = grid_2d(n_wg, engine.limits.max_compute_workgroups_per_dimension);
-        let (name, src) = if use_sg {
-            ("matmul_f32_f16_gemv_trans_b_vec4_sg", MATMUL_F32_F16_GEMV_TRANS_B_VEC4_SG_WGSL)
-        } else if use_vec4 {
-            ("matmul_f32_f16_gemv_trans_b_vec4", MATMUL_F32_F16_GEMV_TRANS_B_VEC4_WGSL)
-        } else {
-            ("matmul_f32_f16_gemv_trans_b", MATMUL_F32_F16_GEMV_TRANS_B_WGSL)
+        let (name, src): (String, &str) = match sg_variant {
+            Some(SubgroupVariant::FixedWave(32)) => (
+                "matmul_f32_f16_gemv_trans_b_vec4_sg".to_owned(),
+                MATMUL_F32_F16_GEMV_TRANS_B_VEC4_SG_WGSL,
+            ),
+            Some(v) => {
+                let idx = match v {
+                    SubgroupVariant::FixedWave(64) => 0,
+                    SubgroupVariant::HybridWave(64) => 1,
+                    SubgroupVariant::HybridWave(_) => 2,
+                    SubgroupVariant::FixedWave(_) => 3,
+                };
+                let wgsl = SG_WGSL_CACHE[idx].get_or_init(|| f16_gemv_vec4_sg_wgsl(v));
+                (format!("matmul_f32_f16_gemv_trans_b_vec4_{}", v.tag()), wgsl.as_str())
+            }
+            None if use_vec4 => (
+                "matmul_f32_f16_gemv_trans_b_vec4".to_owned(),
+                MATMUL_F32_F16_GEMV_TRANS_B_VEC4_WGSL,
+            ),
+            None => (
+                "matmul_f32_f16_gemv_trans_b".to_owned(),
+                MATMUL_F32_F16_GEMV_TRANS_B_WGSL,
+            ),
         };
         (
             name,
@@ -432,26 +570,26 @@ pub fn run_matmul_f32_f16(
         if caps.discrete && m >= 128 && n >= 128 && caps.fits(TILE_128) && caps.workgroup_storage >= 16_512 {
             let wgsl = REG128_WGSL.get_or_init(|| matmul_f32_f16_reg_trans_b_wgsl(TILE_128));
             let grid = tiled_grid(engine, n.div_ceil(TILE_128.bn), m.div_ceil(TILE_128.bm))?;
-            ("matmul_f32_f16_reg128_trans_b", wgsl.as_str(), grid, [m, n, k, 0])
+            ("matmul_f32_f16_reg128_trans_b".to_owned(), wgsl.as_str(), grid, [m, n, k, 0])
         } else if m >= 16 && n >= 64 && caps.fits(TILE_64) {
             let wgsl = REG64_WGSL.get_or_init(|| matmul_f32_f16_reg_trans_b_wgsl(TILE_64));
             let grid = tiled_grid(engine, n.div_ceil(TILE_64.bn), m.div_ceil(TILE_64.bm))?;
-            ("matmul_f32_f16_reg64_trans_b", wgsl.as_str(), grid, [m, n, k, 0])
+            ("matmul_f32_f16_reg64_trans_b".to_owned(), wgsl.as_str(), grid, [m, n, k, 0])
         } else {
             let grid = tiled_grid(engine, n.div_ceil(16), m.div_ceil(16))?;
-            ("matmul_f32_f16_tiled16", MATMUL_F32_F16_TILED16_WGSL, grid, [m, n, k, 1])
+            ("matmul_f32_f16_tiled16".to_owned(), MATMUL_F32_F16_TILED16_WGSL, grid, [m, n, k, 1])
         }
     } else {
         let grid = tiled_grid(engine, n.div_ceil(16), m.div_ceil(16))?;
         (
-            "matmul_f32_f16_tiled16",
+            "matmul_f32_f16_tiled16".to_owned(),
             MATMUL_F32_F16_TILED16_WGSL,
             grid,
             [m, n, k, if trans_b { 1 } else { 0 }],
         )
     };
 
-    let pipeline = engine.get_or_compile(pipeline_name, "main", shader_source)?;
+    let pipeline = engine.get_or_compile(&pipeline_name, "main", shader_source)?;
     let trap = ErrorTrap::push(&engine.device);
     let recorded = engine.stream.record(1, "matmul (f32 x f16)", |rec| {
         let uniform = rec.uniform(&params_bytes(uniform_params))?;

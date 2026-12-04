@@ -171,6 +171,38 @@ fn bench_op(engine: &Engine, iters: usize, mut op: impl FnMut() -> Result<(), St
     Ok(median_ms(&mut timings))
 }
 
+fn bench_batched_gemv<T>(
+    engine: &Engine,
+    iters: usize,
+    batch_dispatches: usize,
+    mut op: impl FnMut() -> Result<T, String>,
+) -> Result<f64, String> {
+    drop(op()?);
+    engine
+        .synchronize()
+        .map_err(|e| format!("GPU sync failed during GEMV warmup: {e:?}"))?;
+
+    let n = batch_dispatches.max(1);
+    let mut timings = Vec::with_capacity(iters);
+    for _ in 0..iters {
+        let mut kept = Vec::with_capacity(n);
+        let t0 = Instant::now();
+        {
+            let _batch = engine
+                .open_batch()
+                .map_err(|e| format!("open_batch failed during GEMV bench: {e:?}"))?;
+            for _ in 0..n {
+                kept.push(op()?);
+            }
+        }
+        engine
+            .synchronize()
+            .map_err(|e| format!("GPU sync failed during GEMV bench: {e:?}"))?;
+        timings.push(t0.elapsed().as_secs_f64() * 1000.0 / (n as f64));
+    }
+    Ok(median_ms(&mut timings))
+}
+
 pub fn run_bench(args: &BenchArgs) -> Result<BenchReport, String> {
     let engine = Engine::init().map_err(|e| format!("GPU engine init failed: {e:?}"))?;
     let (adapter, stats, _) = probe_engine_snapshot()?;
@@ -194,15 +226,14 @@ pub fn run_bench(args: &BenchArgs) -> Result<BenchReport, String> {
     let fp32_gemm_tflops =
         (2.0 * (gemm_dim as f64).powi(3)) / ((fp32_gemm_ms * 1e-3) * 1e12);
 
-    // 2. Decode GEMV (F16, Q8_0, Q4_K)
+    // 2. Decode GEMV (F16, Q8_0, Q4_K) — batched (16x) to measure sustained GPU bandwidth
+    const GEMV_BATCH: usize = 16;
     let x_vec = Tensor::zeros(&[1, gemv_dim], DType::F32)
         .map_err(|e| format!("alloc gemv X failed: {e:?}"))?;
     let w_f16 = Tensor::zeros(&[gemv_dim, gemv_dim], DType::F16)
         .map_err(|e| format!("alloc gemv F16 failed: {e:?}"))?;
-    let f16_gemv_ms = bench_op(&engine, gemv_iters, || {
-        let _ = Linalg::matmul_transposed_b(&x_vec, &w_f16)
-            .map_err(|e| format!("F16 GEMV failed: {e:?}"))?;
-        Ok(())
+    let f16_gemv_ms = bench_batched_gemv(&engine, gemv_iters, GEMV_BATCH, || {
+        Linalg::matmul_transposed_b(&x_vec, &w_f16).map_err(|e| format!("F16 GEMV failed: {e:?}"))
     })?;
     drop(w_f16);
     let f16_bytes = (gemv_dim as f64) * (gemv_dim as f64) * 2.0;
@@ -214,10 +245,8 @@ pub fn run_bench(args: &BenchArgs) -> Result<BenchReport, String> {
     let q8_raw = vec![0u8; q8_bytes_len];
     let w_q8 = QuantizedTensor::from_bytes(&q8_raw, QuantType::Q8_0, &[gemv_dim, gemv_dim])
         .map_err(|e| format!("Q8_0 upload failed: {e:?}"))?;
-    let q8_0_gemv_ms = bench_op(&engine, gemv_iters, || {
-        let _ = Linalg::matmul_quantized(&x_vec, &w_q8)
-            .map_err(|e| format!("Q8_0 GEMV failed: {e:?}"))?;
-        Ok(())
+    let q8_0_gemv_ms = bench_batched_gemv(&engine, gemv_iters, GEMV_BATCH, || {
+        Linalg::matmul_quantized(&x_vec, &w_q8).map_err(|e| format!("Q8_0 GEMV failed: {e:?}"))
     })?;
     let q8_0_gemv_gbps = (q8_bytes_len as f64) / ((q8_0_gemv_ms * 1e-3) * 1e9);
     let q8_0_speedup = if q8_0_gemv_ms > 0.0 { f16_gemv_ms / q8_0_gemv_ms } else { 0.0 };
@@ -229,10 +258,8 @@ pub fn run_bench(args: &BenchArgs) -> Result<BenchReport, String> {
     let q4k_raw = vec![0u8; q4k_bytes_len];
     let w_q4k = QuantizedTensor::from_bytes(&q4k_raw, QuantType::Q4_K, &[gemv_dim, gemv_dim])
         .map_err(|e| format!("Q4_K upload failed: {e:?}"))?;
-    let q4_k_gemv_ms = bench_op(&engine, gemv_iters, || {
-        let _ = Linalg::matmul_quantized(&x_vec, &w_q4k)
-            .map_err(|e| format!("Q4_K GEMV failed: {e:?}"))?;
-        Ok(())
+    let q4_k_gemv_ms = bench_batched_gemv(&engine, gemv_iters, GEMV_BATCH, || {
+        Linalg::matmul_quantized(&x_vec, &w_q4k).map_err(|e| format!("Q4_K GEMV failed: {e:?}"))
     })?;
     let q4_k_gemv_gbps = (q4k_bytes_len as f64) / ((q4_k_gemv_ms * 1e-3) * 1e9);
     let q4_k_speedup = if q4_k_gemv_ms > 0.0 { f16_gemv_ms / q4_k_gemv_ms } else { 0.0 };

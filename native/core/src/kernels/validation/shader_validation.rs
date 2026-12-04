@@ -4,13 +4,14 @@
 
 use naga::valid::{Capabilities, ValidationFlags, Validator};
 
+use crate::engine::SubgroupVariant;
 use crate::kernels::elementwise::{COPY_STRIDED_WGSL, generate_unary_shader, generate_unary_shader_with};
 use crate::kernels::fusion::{self, op};
 use crate::kernels::linalg::batched::BATCHED_TILED16_WGSL;
 use crate::kernels::linalg::f16_matmul::{
     MATMUL_F32_F16_GEMV_TRANS_B_VEC4_SG_WGSL, MATMUL_F32_F16_GEMV_TRANS_B_VEC4_WGSL,
     MATMUL_F32_F16_GEMV_TRANS_B_WGSL, MATMUL_F32_F16_TILED16_WGSL,
-    matmul_f32_f16_reg_trans_b_wgsl,
+    f16_gemv_vec4_sg_wgsl, matmul_f32_f16_reg_trans_b_wgsl,
 };
 use crate::kernels::linalg::matmul::{
     TILE_64, TILE_128, TILED16_WGSL, TRANSPOSE_WGSL, gemv_cols_wgsl, gemv_rows_wgsl, register_kernel_wgsl,
@@ -18,12 +19,13 @@ use crate::kernels::linalg::matmul::{
 use crate::kernels::math::{
     CAST_F16_TO_F32_WGSL, CAST_F32_TO_F16_WGSL, CAST_F32_TO_I32_WGSL, CAST_I32_TO_F32_WGSL, DataType,
     SIGN_F32_PRELUDE, generate_compare_shader, generate_elem_shader, generate_functional_binary_shader,
-    generate_unary_i32_shader, generate_where_shader,
+    generate_same_dtype_copy_wgsl, generate_unary_i32_shader, generate_where_shader,
 };
 use crate::kernels::nn::{Activation, RowOp, row_bias_wgsl};
 use crate::kernels::quant::QuantType;
 use crate::kernels::quant::shaders::{
-    dequantize_f32_wgsl, embedding_quant_wgsl, gemm_tiled16_quant_wgsl, gemv_quant_wgsl,
+    dequantize_f32_wgsl, embedding_quant_wgsl, gemm_tiled16_quant_wgsl, gemm_tiled64_quant_wgsl,
+    gemv_quant_variant_wgsl, gemv_quant_wgsl,
 };
 use crate::kernels::reduce::{
     Load, ReduceOp, axis_argmax_wgsl, axis_kernel_wgsl, flat_kernel_wgsl, row_argmax_wgsl, row_kernel_wgsl,
@@ -246,6 +248,8 @@ fn where_suite() {
 fn cast_suite() {
     validate("cast_f32_to_i32", CAST_F32_TO_I32_WGSL);
     validate("cast_i32_to_f32", CAST_I32_TO_F32_WGSL);
+    validate("cast_f32_to_f32", &generate_same_dtype_copy_wgsl(DataType::F32));
+    validate("cast_i32_to_i32", &generate_same_dtype_copy_wgsl(DataType::I32));
 }
 
 #[test]
@@ -297,6 +301,19 @@ fn f16_and_transformer_shaders() {
         MATMUL_F32_F16_GEMV_TRANS_B_VEC4_SG_WGSL,
         f16_in_f32 | Capabilities::SUBGROUP,
     );
+    for variant in [
+        SubgroupVariant::FixedWave(32),
+        SubgroupVariant::FixedWave(64),
+        SubgroupVariant::HybridWave(32),
+        SubgroupVariant::HybridWave(64),
+    ] {
+        let src = f16_gemv_vec4_sg_wgsl(variant);
+        validate_with(
+            &format!("f16_gemv_{variant:?}"),
+            &src,
+            f16_in_f32 | Capabilities::SUBGROUP,
+        );
+    }
     let sg_mod = naga::front::wgsl::parse_str(MATMUL_F32_F16_GEMV_TRANS_B_VEC4_SG_WGSL).unwrap();
     assert!(
         Validator::new(ValidationFlags::all(), f16_in_f32).validate(&sg_mod).is_err(),
@@ -323,19 +340,28 @@ fn quantized_kernels_portable_and_subgroup_validation() {
         validate(&format!("dequantize_f32_{qtype:?}"), &dequantize_f32_wgsl(qtype));
         validate(&format!("gemv_portable_{qtype:?}"), &gemv_quant_wgsl(qtype, false));
         validate(&format!("gemm_tiled16_{qtype:?}"), &gemm_tiled16_quant_wgsl(qtype));
+        validate(&format!("gemm_tiled64_{qtype:?}"), &gemm_tiled64_quant_wgsl(qtype));
         validate(&format!("embedding_quant_{qtype:?}"), &embedding_quant_wgsl(qtype));
 
-        // Optional subgroup Decode GEMV MUST validate with Capabilities::SUBGROUP
-        // and MUST NOT validate with Capabilities::empty().
-        let sg_src = gemv_quant_wgsl(qtype, true);
-        validate_with(&format!("gemv_subgroup_{qtype:?}"), &sg_src, Capabilities::SUBGROUP);
-        let sg_mod = naga::front::wgsl::parse_str(&sg_src).unwrap();
-        assert!(
-            Validator::new(ValidationFlags::all(), Capabilities::empty())
-                .validate(&sg_mod)
-                .is_err(),
-            "subgroup {qtype:?} gemv must require Capabilities::SUBGROUP"
-        );
+        // Optional subgroup Decode GEMV MUST validate across Fixed32, Fixed64, and Hybrid 32/64
+        // with Capabilities::SUBGROUP and MUST NOT validate with Capabilities::empty().
+        for variant in [
+            SubgroupVariant::FixedWave(32),
+            SubgroupVariant::FixedWave(64),
+            SubgroupVariant::HybridWave(32),
+            SubgroupVariant::HybridWave(64),
+        ] {
+            let sg_src = gemv_quant_variant_wgsl(qtype, Some(variant));
+            validate_with(&format!("gemv_{variant:?}_{qtype:?}"), &sg_src, Capabilities::SUBGROUP);
+            let sg_mod = naga::front::wgsl::parse_str(&sg_src).unwrap();
+            assert!(
+                Validator::new(ValidationFlags::all(), Capabilities::empty())
+                    .validate(&sg_mod)
+                    .is_err(),
+                "subgroup {qtype:?} ({variant:?}) gemv must require Capabilities::SUBGROUP"
+            );
+        }
+        assert!(!gemv_quant_wgsl(qtype, true).is_empty());
     }
 }
 

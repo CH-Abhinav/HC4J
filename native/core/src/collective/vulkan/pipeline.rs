@@ -1175,8 +1175,18 @@ impl SplitKvPipeline {
         local_tokens: u32,
         scale: f32,
     ) -> Hc4jResult<()> {
-        if num_heads == 0 || head_dim == 0 {
-            return Ok(());
+        if num_heads == 0 || num_kv_heads == 0 || head_dim == 0 {
+            return Err(Hc4jError::InvalidParam(
+                "split_kv_attn requires positive num_heads, num_kv_heads, and head_dim",
+            ));
+        }
+        if !num_heads.is_multiple_of(num_kv_heads) {
+            return Err(Hc4jError::InvalidParam(
+                "split_kv_attn requires num_heads to be divisible by num_kv_heads",
+            ));
+        }
+        if !scale.is_finite() {
+            return Err(Hc4jError::InvalidParam("split_kv_attn scale must be finite"));
         }
 
         let params: [u32; 8] = [
