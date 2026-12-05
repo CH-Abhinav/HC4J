@@ -480,8 +480,14 @@ impl DistributedTpMlp {
         // Compute coarsest alignment unit required across all layers' down_proj (K-split dimension) & F16.
         let mut align = 1usize;
         for lw in &weights.layers {
-            let (_, g_fmt, _, _) = lw.gate_proj.raw_bytes_and_spec()?;
-            let (_, u_fmt, _, _) = lw.up_proj.raw_bytes_and_spec()?;
+            let (g_fmt, u_fmt) = if let Some(ref gu) = lw.gate_up_proj {
+                let (_, fmt, _, _) = gu.raw_bytes_and_spec()?;
+                (fmt, fmt)
+            } else {
+                let (_, g_fmt, _, _) = lw.gate_proj.raw_bytes_and_spec()?;
+                let (_, u_fmt, _, _) = lw.up_proj.raw_bytes_and_spec()?;
+                (g_fmt, u_fmt)
+            };
             let (_, d_fmt, d_bs, _) = lw.down_proj.raw_bytes_and_spec()?;
             align = align.max(d_bs);
             if g_fmt == 1 || u_fmt == 1 || d_fmt == 1 {
@@ -507,8 +513,18 @@ impl DistributedTpMlp {
 
         let mut layer_shards = Vec::with_capacity(num_layers);
         for lw in &weights.layers {
-            let (g_bytes, g_fmt, g_bs, g_bb) = lw.gate_proj.raw_bytes_and_spec()?;
-            let (u_bytes, u_fmt, u_bs, u_bb) = lw.up_proj.raw_bytes_and_spec()?;
+            let (g_bytes, g_fmt, g_bs, g_bb, u_bytes, u_fmt, u_bs, u_bb) = if let Some(ref gu) = lw.gate_up_proj {
+                let (gu_bytes, gu_fmt, gu_bs, gu_bb) = gu.raw_bytes_and_spec()?;
+                let row_bytes = (hidden / gu_bs) * gu_bb;
+                let half = inter * row_bytes;
+                let g = gu_bytes[..half].to_vec();
+                let u = gu_bytes[half..].to_vec();
+                (g, gu_fmt, gu_bs, gu_bb, u, gu_fmt, gu_bs, gu_bb)
+            } else {
+                let (g_bytes, g_fmt, g_bs, g_bb) = lw.gate_proj.raw_bytes_and_spec()?;
+                let (u_bytes, u_fmt, u_bs, u_bb) = lw.up_proj.raw_bytes_and_spec()?;
+                (g_bytes, g_fmt, g_bs, g_bb, u_bytes, u_fmt, u_bs, u_bb)
+            };
             let (d_bytes, d_fmt, d_bs, d_bb) = lw.down_proj.raw_bytes_and_spec()?;
 
             let g_row_bytes = (hidden / g_bs) * g_bb;

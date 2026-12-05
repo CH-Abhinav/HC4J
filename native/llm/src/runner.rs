@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use hc4rs::{
-    Collective, Cpu, DType, DeviceProfileC, Engine, Hc4jError, Hc4jResult, HostCpuProfile, Linalg, LinkInfo, Nn,
+    Collective, Cpu, DType, DeviceProfileC, Engine, Hc4jError, Hc4jResult, HostCpuProfile, LinkInfo, Nn,
     Optimizer, RolePlan, SplitKvSpec, Tensor, WorkloadSpec,
 };
 
@@ -267,32 +267,7 @@ impl LlmRunner {
         let i32_tokens: Vec<i32> = tokens.iter().map(|&t| t as i32).collect();
         let token_ids = Tensor::from_i32(&i32_tokens, &[seq_len])?;
 
-        let need_global_mask = seq_len > 1;
-        let global_mask = if need_global_mask {
-            Some(build_attention_mask(
-                seq_len,
-                pos,
-                total_len,
-                0,
-                self.config.num_attention_heads,
-            )?)
-        } else {
-            None
-        };
-
         let sliding_win = self.config.sliding_window.unwrap_or(0);
-        let need_sliding_mask = sliding_win > 0 && (seq_len > 1 || total_len > sliding_win);
-        let sliding_mask = if need_sliding_mask {
-            Some(build_attention_mask(
-                seq_len,
-                pos,
-                total_len,
-                sliding_win,
-                self.config.num_attention_heads,
-            )?)
-        } else {
-            None
-        };
 
         let distributed_active = self.distributed.is_some();
         // Batch GPU compute dispatches when running single-GPU or inside per-layer QKV scopes.
@@ -302,18 +277,29 @@ impl LlmRunner {
             None
         };
 
-        let mut x = self.weights.token_embd.embedding(&token_ids)?; // [S, hidden]
+        let mut residual = self.weights.token_embd.embedding(&token_ids)?; // [S, hidden]
         if (self.config.embed_scale - 1.0).abs() > 1e-6 {
-            x = x.mul_scalar(self.config.embed_scale)?;
+            residual = residual.mul_scalar(self.config.embed_scale)?;
         }
 
         let q_dim = self.config.num_attention_heads * self.config.head_dim;
+        let kv_dim = self.config.num_key_value_heads * self.config.head_dim;
         let attn_scale = 1.0f32 / (self.config.head_dim as f32).sqrt();
-        let gqa_ratio = self.config.gqa_ratio();
+
+        let mut h = if !self.weights.layers.is_empty() {
+            Some(Nn::rms_norm(
+                &residual,
+                Some(&self.weights.layers[0].attn_norm),
+                self.config.rms_norm_eps,
+            )?)
+        } else {
+            None
+        };
+        let mut final_norm_out: Option<Tensor> = None;
 
         for layer_idx in 0..self.config.num_hidden_layers {
-            let residual = x;
             let lw = &self.weights.layers[layer_idx];
+            let layer_h = h.take().ok_or(Hc4jError::InvalidParam("missing normalized hidden state"))?;
             let (q_rope, k_rope, v_3d) = {
                 let _layer_batch = if distributed_active && collective_ctx.is_none() {
                     Some(self.engine.open_batch()?)
@@ -321,13 +307,17 @@ impl LlmRunner {
                     None
                 };
 
-                // 1. Pre-attention RMSNorm
-                let h = Nn::rms_norm(&residual, Some(&lw.attn_norm), self.config.rms_norm_eps)?;
-
-                // 2. Q / K / V linear projections (quantized / F16 / F32 transparently)
-                let q_proj = lw.q_proj.linear_transposed(&h, lw.q_bias.as_ref())?; // [S, q_dim]
-                let k_proj = lw.k_proj.linear_transposed(&h, lw.k_bias.as_ref())?; // [S, kv_dim]
-                let v_proj = lw.v_proj.linear_transposed(&h, lw.v_bias.as_ref())?; // [S, kv_dim]
+                // Q / K / V linear projections (merged [W_q; W_k; W_v] when compatible, else separate)
+                let (q_proj, k_proj, v_proj) = if let Some(ref qkv_w) = lw.qkv_proj {
+                    let qkv = qkv_w.linear_transposed(&layer_h, lw.qkv_bias.as_ref())?;
+                    Nn::split_qkv(&qkv, q_dim, kv_dim)?
+                } else {
+                    (
+                        lw.q_proj.linear_transposed(&layer_h, lw.q_bias.as_ref())?,
+                        lw.k_proj.linear_transposed(&layer_h, lw.k_bias.as_ref())?,
+                        lw.v_proj.linear_transposed(&layer_h, lw.v_bias.as_ref())?,
+                    )
+                };
 
                 let mut q_3d = q_proj.reshape(&[seq_len, self.config.num_attention_heads, self.config.head_dim])?;
                 let mut k_3d = k_proj.reshape(&[seq_len, self.config.num_key_value_heads, self.config.head_dim])?;
@@ -341,12 +331,12 @@ impl LlmRunner {
                     k_3d = Nn::rms_norm(&k_3d, Some(k_norm), self.config.rms_norm_eps)?;
                 }
 
-                // 3. Rotary Position Embeddings (interleaved for GGUF Llama/Mistral, NeoX otherwise)
+                // Rotary Position Embeddings (interleaved for GGUF Llama/Mistral, NeoX otherwise)
                 let theta = self.config.layer_rope_theta(layer_idx);
                 let q_rope = Nn::rope_with_mode(&q_3d, pos as u32, theta, self.config.rope_interleaved)?;
                 let k_rope = Nn::rope_with_mode(&k_3d, pos as u32, theta, self.config.rope_interleaved)?;
 
-                // 4. Append K & V into VRAM caches [num_kv_heads, max_seq_len, head_dim]
+                // Append K & V into VRAM caches [num_kv_heads, max_seq_len, head_dim]
                 match self.kv_dtype {
                     DType::F16 => {
                         Nn::kv_cache_append_f16(&self.k_caches[layer_idx], &k_rope, pos as u32)?;
@@ -399,7 +389,7 @@ impl LlmRunner {
                 skv.append_new_tokens(layer_idx, pos, seq_len, &k_new, &v_new)?;
             }
 
-            // 5. Attention
+            // Attention
             let is_sliding = self.config.is_sliding_layer(layer_idx);
             let sliding_blocks_fused = is_sliding && sliding_win > 0 && total_len > sliding_win;
             let attn_flat = if let Some(ref dist) = self.distributed
@@ -436,77 +426,19 @@ impl LlmRunner {
                     DType::I32 => unreachable!(),
                 }
             } else {
-                // General GPU batched path (Prefill S>1, attention softcap, or active sliding window)
-                let (k_slice, v_slice) = match self.kv_dtype {
-                    DType::F16 => (
-                        Nn::kv_cache_unpack_f16(&self.k_caches[layer_idx], 0, total_len as u32)?,
-                        Nn::kv_cache_unpack_f16(&self.v_caches[layer_idx], 0, total_len as u32)?,
-                    ),
-                    DType::F32 => (
-                        self.k_caches[layer_idx].slice_ranges(&[
-                            (0, self.config.num_key_value_heads),
-                            (0, total_len),
-                            (0, self.config.head_dim),
-                        ])?,
-                        self.v_caches[layer_idx].slice_ranges(&[
-                            (0, self.config.num_key_value_heads),
-                            (0, total_len),
-                            (0, self.config.head_dim),
-                        ])?,
-                    ),
-                    DType::I32 => unreachable!(),
-                };
-
-                let (k_heads, v_heads) = if gqa_ratio == 1 {
-                    (k_slice, v_slice)
-                } else {
-                    let k_exp = k_slice
-                        .unsqueeze(1)?
-                        .broadcast_to(&[
-                            self.config.num_key_value_heads,
-                            gqa_ratio,
-                            total_len,
-                            self.config.head_dim,
-                        ])?
-                        .contiguous()?
-                        .reshape(&[self.config.num_attention_heads, total_len, self.config.head_dim])?;
-                    let v_exp = v_slice
-                        .unsqueeze(1)?
-                        .broadcast_to(&[
-                            self.config.num_key_value_heads,
-                            gqa_ratio,
-                            total_len,
-                            self.config.head_dim,
-                        ])?
-                        .contiguous()?
-                        .reshape(&[self.config.num_attention_heads, total_len, self.config.head_dim])?;
-                    (k_exp, v_exp)
-                };
-
-                let q_heads = q_rope.permute(&[1, 0, 2])?; // [num_heads, S, head_dim]
-                let k_heads_t = k_heads.permute(&[0, 2, 1])?; // [num_heads, head_dim, total_len]
-                let mut scores = Linalg::matmul_batched(&q_heads, &k_heads_t)?.mul_scalar(attn_scale)?;
-
-                if let Some(cap) = self.config.attn_logit_softcap
-                    && cap > 0.0
-                {
-                    scores = scores.mul_scalar(1.0 / cap)?.tanh()?.mul_scalar(cap)?;
-                }
-
-                let mask = if is_sliding && sliding_win > 0 {
-                    sliding_mask.as_ref()
-                } else {
-                    global_mask.as_ref()
-                };
-                if let Some(m) = mask {
-                    scores = scores.add(m)?;
-                }
-
-                let probs = Nn::softmax(&scores)?; // [num_heads, S, total_len]
-                let ctx = Linalg::matmul_batched(&probs, &v_heads)?; // [num_heads, S, head_dim]
-                ctx.permute(&[1, 0, 2])?
-                    .contiguous()?
-                    .reshape(&[seq_len, q_dim])?
+                // Single-dispatch fused FlashAttention Prefill / sliding-window / softcap path
+                let win = if is_sliding { sliding_win as u32 } else { 0u32 };
+                let cap = self.config.attn_logit_softcap.unwrap_or(0.0);
+                Nn::flash_prefill_attn(
+                    &q_rope,
+                    &self.k_caches[layer_idx],
+                    &self.v_caches[layer_idx],
+                    total_len as u32,
+                    pos as u32,
+                    attn_scale,
+                    win,
+                    cap,
+                )?
             };
 
             let lw = &self.weights.layers[layer_idx];
@@ -514,41 +446,70 @@ impl LlmRunner {
             if let Some(post_attn_norm) = &lw.post_attn_norm {
                 attn_proj = Nn::rms_norm(&attn_proj, Some(post_attn_norm), self.config.rms_norm_eps)?;
             }
-            let h_mid = residual.add(&attn_proj)?;
 
-            // 6. Pre-FFN RMSNorm + SwiGLU / GeGLU (Tensor-Parallel across active ranks or single-GPU) + Post-FFN RMSNorm
-            let ffn_in = Nn::rms_norm(&h_mid, Some(&lw.ffn_norm), self.config.rms_norm_eps)?;
+            // Fused Residual Add + Pre-FFN RMSNorm (updates `residual` in-place to h_mid)
+            let ffn_in = Nn::residual_rms_norm(
+                &residual,
+                &attn_proj,
+                Some(&lw.ffn_norm),
+                self.config.rms_norm_eps,
+            )?;
+
+            // Fused SwiGLU / GeGLU MLP (Tensor-Parallel across active ranks, merged gate+up, or separate)
             let mut ffn_out = if let Some(ref mut dist) = self.distributed
                 && let Some(ref mut tp) = dist.tp_mlp
             {
                 tp.forward_layer(layer_idx, &ffn_in, seq_len)?
+            } else if let Some(ref gu_w) = lw.gate_up_proj {
+                let gate_up = gu_w.linear_transposed(&ffn_in, None)?;
+                let ffn_hidden = Nn::gated_act_mul_split(&gate_up, self.config.use_geglu)?;
+                lw.down_proj.linear_transposed(&ffn_hidden, None)?
             } else {
                 let gate = lw.gate_proj.linear_transposed(&ffn_in, None)?;
                 let up = lw.up_proj.linear_transposed(&ffn_in, None)?;
-                let act_gate = if self.config.use_geglu {
-                    Nn::gelu(&gate)?
-                } else {
-                    Nn::silu(&gate)?
-                };
-                let ffn_hidden = act_gate.mul(&up)?;
+                let ffn_hidden = Nn::gated_act_mul(&gate, &up, self.config.use_geglu)?;
                 lw.down_proj.linear_transposed(&ffn_hidden, None)?
             };
             if let Some(post_ffn_norm) = &lw.post_ffn_norm {
                 ffn_out = Nn::rms_norm(&ffn_out, Some(post_ffn_norm), self.config.rms_norm_eps)?;
             }
-            x = h_mid.add(&ffn_out)?;
+
+            // Fused Residual Add + Next Layer Pre-Attention RMSNorm (or Final Output RMSNorm)
+            if layer_idx + 1 < self.config.num_hidden_layers {
+                h = Some(Nn::residual_rms_norm(
+                    &residual,
+                    &ffn_out,
+                    Some(&self.weights.layers[layer_idx + 1].attn_norm),
+                    self.config.rms_norm_eps,
+                )?);
+            } else if !last_only || seq_len == 1 {
+                final_norm_out = Some(Nn::residual_rms_norm(
+                    &residual,
+                    &ffn_out,
+                    Some(&self.weights.output_norm),
+                    self.config.rms_norm_eps,
+                )?);
+            } else {
+                residual = residual.add(&ffn_out)?;
+            }
         }
 
         self.cur_pos = total_len;
 
-        // 7. Slice last token BEFORE Final RMSNorm & LM head when only next-token logits are needed
-        let x_for_head = if last_only && seq_len > 1 {
-            x.slice_ranges(&[(seq_len - 1, seq_len), (0, self.config.hidden_size)])?
-                .contiguous()?
-        } else {
-            x
+        // Slice last token BEFORE Final RMSNorm & LM head when only next-token logits are needed
+        let norm_out = match final_norm_out {
+            Some(n) => n,
+            None => {
+                let x_for_head = if last_only && seq_len > 1 {
+                    residual
+                        .slice_ranges(&[(seq_len - 1, seq_len), (0, self.config.hidden_size)])?
+                        .contiguous()?
+                } else {
+                    residual
+                };
+                Nn::rms_norm(&x_for_head, Some(&self.weights.output_norm), self.config.rms_norm_eps)?
+            }
         };
-        let norm_out = Nn::rms_norm(&x_for_head, Some(&self.weights.output_norm), self.config.rms_norm_eps)?;
         let mut logits = self.weights.lm_head().linear_transposed(&norm_out, None)?;
         if let Some(cap) = self.config.final_logit_softcap
             && cap > 0.0
@@ -1068,32 +1029,8 @@ impl LlmRunner {
             logits.slice_ranges(&[(rows - 1, rows), (0, vocab)])?.contiguous()?
         };
         let host_logits = last_row.to_f32_vec()?;
-        Ok(sampler.sample(&host_logits, history))
+    Ok(sampler.sample(&host_logits, history))
     }
-}
-
-fn build_attention_mask(
-    seq_len: usize,
-    pos_offset: usize,
-    total_len: usize,
-    sliding_window: usize,
-    num_heads: usize,
-) -> Hc4jResult<Tensor> {
-    let mut mask = vec![0.0f32; seq_len * total_len];
-    for q_idx in 0..seq_len {
-        let abs_q = pos_offset + q_idx;
-        let row_off = q_idx * total_len;
-        for k_idx in 0..total_len {
-            let masked_future = k_idx > abs_q;
-            let masked_window =
-                sliding_window > 0 && abs_q >= sliding_window && k_idx <= abs_q - sliding_window;
-            if masked_future || masked_window {
-                mask[row_off + k_idx] = -1.0e9;
-            }
-        }
-    }
-    let m = Tensor::from_f32(&mask, &[1, seq_len, total_len])?;
-    m.broadcast_to(&[num_heads, seq_len, total_len])
 }
 
 fn pack_head_seq_to_seq_head(

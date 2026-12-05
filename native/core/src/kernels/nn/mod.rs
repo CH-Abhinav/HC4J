@@ -28,6 +28,7 @@
 pub mod activations;
 pub mod bias;
 pub mod embedding;
+pub mod flash_prefill_attn;
 pub mod gqa_decode_attn;
 pub mod kv_cache;
 pub mod rope;
@@ -36,6 +37,7 @@ pub mod row_ops;
 pub use activations::*;
 pub use bias::*;
 pub use embedding::*;
+pub use flash_prefill_attn::*;
 pub use gqa_decode_attn::*;
 pub use kv_cache::*;
 pub use rope::*;

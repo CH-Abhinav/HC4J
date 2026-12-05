@@ -1105,6 +1105,101 @@ impl Nn {
         x.tanh()
     }
 
+    /// Fused SwiGLU / GeGLU gating: `out[i] = silu_or_gelu(gate[i]) * up[i]`.
+    pub fn gated_act_mul(gate: &Tensor, up: &Tensor, use_geglu: bool) -> Hc4jResult<Tensor> {
+        if gate.dtype != DType::F32 || up.dtype != DType::F32 {
+            return Err(Hc4jError::InvalidParam("gated_act_mul requires F32 tensors"));
+        }
+        if gate.shape != up.shape {
+            return Err(Hc4jError::InvalidParam("gated_act_mul gate and up shapes must match"));
+        }
+        let eg = gate.contiguous()?;
+        let eu = up.contiguous()?;
+        let out = Tensor::uninit(&eg.shape, DType::F32)?;
+        kernels::nn::run_gated_act_mul_f32(eg.id(), eu.id(), out.id(), eg.numel, use_geglu)?;
+        Ok(out)
+    }
+
+    /// Fused split-input SwiGLU / GeGLU over `[rows, 2 * inter_dim]` concatenated `[gate; up]`.
+    pub fn gated_act_mul_split(gate_up: &Tensor, use_geglu: bool) -> Hc4jResult<Tensor> {
+        let eg = gate_up.contiguous()?;
+        let (rows, double_inter) = Self::rows_cols(&eg)?;
+        if !double_inter.is_multiple_of(2) {
+            return Err(Hc4jError::InvalidParam(
+                "gated_act_mul_split last dimension must be even (2 * inter_dim)",
+            ));
+        }
+        let inter_dim = double_inter / 2;
+        let mut out_shape = eg.shape.clone();
+        if let Some(last) = out_shape.last_mut() {
+            *last = inter_dim as usize;
+        }
+        let out = Tensor::uninit(&out_shape, DType::F32)?;
+        kernels::nn::run_gated_act_mul_split_f32(eg.id(), out.id(), rows, inter_dim, use_geglu)?;
+        Ok(out)
+    }
+
+    /// Splits concatenated `[rows, q_dim + 2 * kv_dim]` into `(Q [rows, q_dim], K [rows, kv_dim], V [rows, kv_dim])`.
+    pub fn split_qkv(qkv: &Tensor, q_dim: usize, kv_dim: usize) -> Hc4jResult<(Tensor, Tensor, Tensor)> {
+        let eq = qkv.contiguous()?;
+        let (rows, cols) = Self::rows_cols(&eq)?;
+        let expected = q_dim
+            .checked_add(kv_dim.checked_mul(2).ok_or(Hc4jError::InvalidParam("kv_dim overflows"))?)
+            .ok_or(Hc4jError::InvalidParam("q_dim + 2*kv_dim overflows"))?;
+        if cols as usize != expected || q_dim == 0 || kv_dim == 0 {
+            return Err(Hc4jError::InvalidParam(
+                "split_qkv cols must equal q_dim + 2 * kv_dim",
+            ));
+        }
+        let rows_u = rows as usize;
+        let q = Tensor::uninit(&[rows_u, q_dim], DType::F32)?;
+        let k = Tensor::uninit(&[rows_u, kv_dim], DType::F32)?;
+        let v = Tensor::uninit(&[rows_u, kv_dim], DType::F32)?;
+        let q_u32 = u32::try_from(q_dim).map_err(|_| Hc4jError::InvalidParam("q_dim exceeds u32"))?;
+        let kv_u32 = u32::try_from(kv_dim).map_err(|_| Hc4jError::InvalidParam("kv_dim exceeds u32"))?;
+        kernels::nn::run_split_qkv_f32(eq.id(), q.id(), k.id(), v.id(), rows, q_u32, kv_u32)?;
+        Ok((q, k, v))
+    }
+
+    /// Fused Residual Add + RMSNorm: updates `x = x + residual` in-place and returns
+    /// `rms_norm(x_updated, gamma, eps)`. Requires `x` to be contiguous with `offset == 0`.
+    pub fn residual_rms_norm(
+        x: &Tensor,
+        residual: &Tensor,
+        gamma: Option<&Tensor>,
+        eps: f32,
+    ) -> Hc4jResult<Tensor> {
+        if x.dtype != DType::F32 || !x.is_contiguous() || x.offset != 0 {
+            return Err(Hc4jError::InvalidParam(
+                "residual_rms_norm x must be contiguous zero-offset F32",
+            ));
+        }
+        let er = residual.contiguous()?;
+        if x.shape != er.shape {
+            return Err(Hc4jError::InvalidParam(
+                "residual_rms_norm x and residual shapes must match",
+            ));
+        }
+        let (rows, cols) = Self::rows_cols(x)?;
+        if let Some(g) = gamma
+            && (g.dtype != DType::F32 || g.numel != cols as usize)
+        {
+            return Err(Hc4jError::InvalidParam("gamma must be F32 with length == cols"));
+        }
+        let out = Tensor::uninit(&x.shape, DType::F32)?;
+        let g_id = gamma.map_or(0, Tensor::id);
+        kernels::nn::run_residual_rms_norm_f32(
+            x.id(),
+            er.id(),
+            g_id,
+            out.id(),
+            rows,
+            cols,
+            eps.to_bits(),
+        )?;
+        Ok(out)
+    }
+
     /// Token embedding lookup (`table` may be `F32` or packed `F16`, `indices` is `I32`).
     pub fn embedding(table: &Tensor, indices: &Tensor) -> Hc4jResult<Tensor> {
         if table.shape.len() != 2 || indices.dtype != DType::I32 {
@@ -1393,6 +1488,70 @@ impl Nn {
             total_len,
             u32::try_from(head_dim).map_err(|_| Hc4jError::InvalidParam("head_dim exceeds u32"))?,
             scale.to_bits(),
+        )?;
+        Ok(out)
+    }
+
+    /// Fused FlashAttention Prefill (or sliding-window / softcap attention) reading
+    /// directly from `F32` or packed `F16` VRAM KV caches `[num_kv_heads, max_seq_len, head_dim]`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn flash_prefill_attn(
+        q: &Tensor,
+        k_cache: &Tensor,
+        v_cache: &Tensor,
+        total_len: u32,
+        pos_offset: u32,
+        scale: f32,
+        sliding_window: u32,
+        softcap: f32,
+    ) -> Hc4jResult<Tensor> {
+        if q.dtype != DType::F32 {
+            return Err(Hc4jError::InvalidParam("flash_prefill_attn requires F32 q"));
+        }
+        let kv_is_f16 = match (k_cache.dtype, v_cache.dtype) {
+            (DType::F32, DType::F32) => false,
+            (DType::F16, DType::F16) => true,
+            _ => {
+                return Err(Hc4jError::InvalidParam(
+                    "flash_prefill_attn KV caches must both be F32 or both be F16",
+                ));
+            }
+        };
+        if !k_cache.is_contiguous() || k_cache.offset != 0 || !v_cache.is_contiguous() || v_cache.offset != 0 {
+            return Err(Hc4jError::InvalidParam("KV caches must be contiguous zero-offset"));
+        }
+        if k_cache.shape.len() != 3 || k_cache.shape != v_cache.shape {
+            return Err(Hc4jError::InvalidParam("KV caches must have matching 3-D shapes"));
+        }
+        let eq = q.contiguous()?;
+        let (seq_len, num_heads, head_dim) = match *eq.shape.as_slice() {
+            [s, h, d] => (s, h, d),
+            _ => {
+                return Err(Hc4jError::InvalidParam(
+                    "flash_prefill_attn q must have shape [seq_len, num_heads, head_dim]",
+                ));
+            }
+        };
+        if head_dim != k_cache.shape[2] {
+            return Err(Hc4jError::InvalidParam("flash_prefill_attn head_dim mismatch"));
+        }
+        let out = Tensor::uninit(&[seq_len, num_heads * head_dim], DType::F32)?;
+        kernels::nn::run_flash_prefill_attn(
+            eq.id(),
+            k_cache.id(),
+            v_cache.id(),
+            out.id(),
+            u32::try_from(seq_len).map_err(|_| Hc4jError::InvalidParam("seq_len exceeds u32"))?,
+            total_len,
+            pos_offset,
+            u32::try_from(k_cache.shape[1]).map_err(|_| Hc4jError::InvalidParam("max_seq_len exceeds u32"))?,
+            u32::try_from(num_heads).map_err(|_| Hc4jError::InvalidParam("num_heads exceeds u32"))?,
+            u32::try_from(k_cache.shape[0]).map_err(|_| Hc4jError::InvalidParam("kv_heads exceeds u32"))?,
+            u32::try_from(head_dim).map_err(|_| Hc4jError::InvalidParam("head_dim exceeds u32"))?,
+            scale,
+            sliding_window,
+            softcap,
+            kv_is_f16,
         )?;
         Ok(out)
     }

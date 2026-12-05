@@ -154,7 +154,10 @@ fn transport_name(code: u32) -> &'static str {
 }
 
 fn bench_op(engine: &Engine, iters: usize, mut op: impl FnMut() -> Result<(), String>) -> Result<f64, String> {
-    op()?;
+    // 3 warm-up dispatches so discrete GPUs ramp up to peak P0 clocks before timing.
+    for _ in 0..3 {
+        op()?;
+    }
     engine
         .synchronize()
         .map_err(|e| format!("GPU sync failed during warmup: {e:?}"))?;
@@ -177,12 +180,23 @@ fn bench_batched_gemv<T>(
     batch_dispatches: usize,
     mut op: impl FnMut() -> Result<T, String>,
 ) -> Result<f64, String> {
-    drop(op()?);
-    engine
-        .synchronize()
-        .map_err(|e| format!("GPU sync failed during GEMV warmup: {e:?}"))?;
-
     let n = batch_dispatches.max(1);
+    // 2 full batched warm-ups before measuring sustained memory bandwidth.
+    for _ in 0..2 {
+        let mut warm = Vec::with_capacity(n);
+        {
+            let _batch = engine
+                .open_batch()
+                .map_err(|e| format!("open_batch failed during GEMV warmup: {e:?}"))?;
+            for _ in 0..n {
+                warm.push(op()?);
+            }
+        }
+        engine
+            .synchronize()
+            .map_err(|e| format!("GPU sync failed during GEMV warmup: {e:?}"))?;
+    }
+
     let mut timings = Vec::with_capacity(iters);
     for _ in 0..iters {
         let mut kept = Vec::with_capacity(n);

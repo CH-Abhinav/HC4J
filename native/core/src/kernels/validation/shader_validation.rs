@@ -11,7 +11,8 @@ use crate::kernels::linalg::batched::BATCHED_TILED16_WGSL;
 use crate::kernels::linalg::f16_matmul::{
     MATMUL_F32_F16_GEMV_TRANS_B_VEC4_SG_WGSL, MATMUL_F32_F16_GEMV_TRANS_B_VEC4_WGSL,
     MATMUL_F32_F16_GEMV_TRANS_B_WGSL, MATMUL_F32_F16_TILED16_WGSL,
-    f16_gemv_vec4_sg_wgsl, matmul_f32_f16_reg_trans_b_wgsl,
+    f16_gemv_vec4_sg_wgsl, matmul_f32_f16_reg_trans_b_native_f16_wgsl,
+    matmul_f32_f16_reg_trans_b_wgsl,
 };
 use crate::kernels::linalg::matmul::{
     TILE_64, TILE_128, TILED16_WGSL, TRANSPOSE_WGSL, gemv_cols_wgsl, gemv_rows_wgsl, register_kernel_wgsl,
@@ -21,11 +22,14 @@ use crate::kernels::math::{
     SIGN_F32_PRELUDE, generate_compare_shader, generate_elem_shader, generate_functional_binary_shader,
     generate_same_dtype_copy_wgsl, generate_unary_i32_shader, generate_where_shader,
 };
-use crate::kernels::nn::{Activation, RowOp, row_bias_wgsl};
+use crate::kernels::nn::{
+    Activation, RowOp, gated_act_mul_split_wgsl, gated_act_mul_wgsl, residual_rms_norm_wgsl,
+    row_bias_wgsl, split_qkv_wgsl,
+};
 use crate::kernels::quant::QuantType;
 use crate::kernels::quant::shaders::{
-    dequantize_f32_wgsl, embedding_quant_wgsl, gemm_tiled16_quant_wgsl, gemm_tiled64_quant_wgsl,
-    gemv_quant_variant_wgsl, gemv_quant_wgsl,
+    dequantize_f16_wgsl, dequantize_f32_wgsl, embedding_quant_wgsl, gemm_tiled16_quant_wgsl,
+    gemm_tiled64_quant_wgsl, gemv_quant_multirow_wgsl, gemv_quant_variant_wgsl, gemv_quant_wgsl,
 };
 use crate::kernels::reduce::{
     Load, ReduceOp, axis_argmax_wgsl, axis_kernel_wgsl, flat_kernel_wgsl, row_argmax_wgsl, row_kernel_wgsl,
@@ -184,6 +188,13 @@ fn nn_row_kernels() {
         validate(&op.name(), &op.wgsl());
     }
     validate("row bias", &row_bias_wgsl());
+    validate("residual_rms_norm_affine", &residual_rms_norm_wgsl(true));
+    validate("residual_rms_norm_plain", &residual_rms_norm_wgsl(false));
+    validate("gated_act_mul_swiglu", &gated_act_mul_wgsl(false));
+    validate("gated_act_mul_geglu", &gated_act_mul_wgsl(true));
+    validate("gated_act_mul_split_swiglu", &gated_act_mul_split_wgsl(false));
+    validate("gated_act_mul_split_geglu", &gated_act_mul_split_wgsl(true));
+    validate("split_qkv", &split_qkv_wgsl());
 }
 
 #[test]
@@ -298,6 +309,14 @@ fn f16_and_transformer_shaders() {
         "gqa_decode_attn_f16_kv",
         crate::kernels::nn::gqa_decode_attn::GQA_DECODE_ATTN_F16_KV_WGSL,
     );
+    validate(
+        "flash_prefill_attn_f32",
+        crate::kernels::nn::flash_prefill_attn::FLASH_PREFILL_ATTN_F32_WGSL,
+    );
+    validate(
+        "flash_prefill_attn_f16_kv",
+        crate::kernels::nn::flash_prefill_attn::FLASH_PREFILL_ATTN_F16_KV_WGSL,
+    );
 
     // Portable f16 shaders use standard WGSL 1.0 pack2x16float/unpack2x16float (no `enable f16;`):
     let f16_in_f32 = Capabilities::SHADER_FLOAT16_IN_FLOAT32;
@@ -339,6 +358,17 @@ fn f16_and_transformer_shaders() {
         &matmul_f32_f16_reg_trans_b_wgsl(TILE_128),
         f16_in_f32,
     );
+    for (label, cfg) in [("native64", TILE_64), ("native128", TILE_128)] {
+        let src = matmul_f32_f16_reg_trans_b_native_f16_wgsl(cfg);
+        validate_with(&format!("matmul_f32_f16_{label}_trans_b"), &src, Capabilities::SHADER_FLOAT16);
+        let parsed = naga::front::wgsl::parse_str(&src).unwrap();
+        assert!(
+            Validator::new(ValidationFlags::all(), Capabilities::empty())
+                .validate(&parsed)
+                .is_err(),
+            "{label} enable f16 shader must require Capabilities::SHADER_FLOAT16"
+        );
+    }
     validate_with("embedding_f16", crate::kernels::nn::embedding::EMBEDDING_F16_WGSL, f16_in_f32);
 }
 
@@ -347,32 +377,47 @@ fn quantized_kernels_portable_and_subgroup_validation() {
     for qtype in [QuantType::Q4_0, QuantType::Q8_0, QuantType::Q4_K, QuantType::Q6_K] {
         // Every portable shader MUST validate with Capabilities::empty() (zero f16 / subgroup requirement).
         validate(&format!("dequantize_f32_{qtype:?}"), &dequantize_f32_wgsl(qtype));
+        validate(&format!("dequantize_f16_portable_{qtype:?}"), &dequantize_f16_wgsl(qtype, false));
+        validate_with(
+            &format!("dequantize_f16_fast_{qtype:?}"),
+            &dequantize_f16_wgsl(qtype, true),
+            Capabilities::SHADER_FLOAT16_IN_FLOAT32,
+        );
         validate(&format!("gemv_portable_{qtype:?}"), &gemv_quant_wgsl(qtype, false));
         validate(&format!("gemm_tiled16_{qtype:?}"), &gemm_tiled16_quant_wgsl(qtype));
         validate(&format!("gemm_tiled64_{qtype:?}"), &gemm_tiled64_quant_wgsl(qtype));
         validate(&format!("embedding_quant_{qtype:?}"), &embedding_quant_wgsl(qtype));
 
-        // Optional subgroup Decode GEMV MUST validate across Fixed32, Fixed64, and Hybrid 32/64
-        // with Capabilities::SUBGROUP and MUST NOT validate with Capabilities::empty().
-        for variant in [
-            SubgroupVariant::FixedWave(32),
-            SubgroupVariant::FixedWave(64),
-            SubgroupVariant::HybridWave(32),
-            SubgroupVariant::HybridWave(64),
-        ] {
-            let sg_src = gemv_quant_variant_wgsl(qtype, Some(variant));
-            validate_with(&format!("gemv_{variant:?}_{qtype:?}"), &sg_src, Capabilities::SUBGROUP);
-            let sg_mod = naga::front::wgsl::parse_str(&sg_src).unwrap();
-            assert!(
-                Validator::new(ValidationFlags::all(), Capabilities::empty())
-                    .validate(&sg_mod)
-                    .is_err(),
-                "subgroup {qtype:?} ({variant:?}) gemv must require Capabilities::SUBGROUP"
+        for n_rows in [1u32, 2, 4] {
+            validate(
+                &format!("gemv_portable_{qtype:?}_r{n_rows}"),
+                &gemv_quant_multirow_wgsl(qtype, None, n_rows),
             );
+            // Optional subgroup Decode GEMV MUST validate across Fixed32, Fixed64, and Hybrid 32/64
+            // with Capabilities::SUBGROUP and MUST NOT validate with Capabilities::empty().
+            for variant in [
+                SubgroupVariant::FixedWave(32),
+                SubgroupVariant::FixedWave(64),
+                SubgroupVariant::HybridWave(32),
+                SubgroupVariant::HybridWave(64),
+            ] {
+                let sg_src = gemv_quant_multirow_wgsl(qtype, Some(variant), n_rows);
+                validate_with(
+                    &format!("gemv_{variant:?}_{qtype:?}_r{n_rows}"),
+                    &sg_src,
+                    Capabilities::SUBGROUP,
+                );
+                let sg_mod = naga::front::wgsl::parse_str(&sg_src).unwrap();
+                assert!(
+                    Validator::new(ValidationFlags::all(), Capabilities::empty())
+                        .validate(&sg_mod)
+                        .is_err(),
+                    "subgroup {qtype:?} ({variant:?} r{n_rows}) gemv must require Capabilities::SUBGROUP"
+                );
+            }
         }
+        assert!(!gemv_quant_variant_wgsl(qtype, Some(SubgroupVariant::FixedWave(32))).is_empty());
         assert!(!gemv_quant_wgsl(qtype, true).is_empty());
     }
 }
-
-
 

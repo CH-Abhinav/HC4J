@@ -135,8 +135,14 @@ pub fn execute_run(args: &RunArgs) -> Result<(), String> {
     };
 
     if args.warmup {
+        let warm_len = 16.min(runner.max_seq_len()).max(1);
+        if warm_len > 1 {
+            let _ = runner.forward_prefill_last(&vec![bos_fallback; warm_len], 0);
+            runner.reset_kv_cache();
+        }
         let _ = runner.forward_token(bos_fallback, 0);
         runner.reset_kv_cache();
+        let _ = runner.engine().synchronize();
     }
 
     if let Some(ref prompt_text) = args.prompt {

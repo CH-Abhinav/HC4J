@@ -7,12 +7,15 @@ use std::sync::OnceLock;
 use crate::engine::{ErrorTrap, SubgroupVariant};
 use crate::engine::error::{Hc4jError, Hc4jResult};
 use crate::kernels::elementwise::{grid_2d, grid_for_threads};
+use crate::kernels::linalg::f16_matmul::encode_matmul_f32_f16_resource;
 use crate::kernels::linalg::matmul::dispatch::{bind_group, tiled_grid};
+use crate::kernels::linalg::matmul::plan::FLAG_TRANS_B;
 use crate::kernels::reduce::params_bytes;
 use crate::memory::{TensorId, manager};
 
 use super::shaders::{
-    dequantize_f32_wgsl, embedding_quant_wgsl, gemm_tiled64_quant_wgsl, gemv_quant_variant_wgsl,
+    dequantize_f16_threads_per_block, dequantize_f16_wgsl, dequantize_f32_wgsl, embedding_quant_wgsl,
+    gemm_tiled64_quant_wgsl, gemv_quant_multirow_wgsl,
 };
 use super::types::QuantType;
 
@@ -114,9 +117,109 @@ pub fn run_dequantize_f32(
     recorded.and(trapped)
 }
 
+#[allow(clippy::too_many_arguments)]
+fn encode_dequantize_f16_resource(
+    engine: &crate::engine::GpuEngine,
+    span_q: &crate::memory::DeviceSpan,
+    out_binding: wgpu::BindingResource<'_>,
+    num_elements: u64,
+    qtype: QuantType,
+    req_q_bytes: u64,
+    req_out_bytes: u64,
+) -> Hc4jResult<()> {
+    let num_blocks = num_elements / (qtype.block_size() as u64);
+    let num_blocks_u32 = u32::try_from(num_blocks)
+        .map_err(|_| Hc4jError::Unsupported("dequantize_f16 num_blocks exceeds u32"))?;
+    let total_threads = num_blocks
+        .checked_mul(u64::from(dequantize_f16_threads_per_block(qtype)))
+        .ok_or(Hc4jError::InvalidParam("dequantize_f16 thread count overflows"))?;
+
+    static PORTABLE_SHADERS: [OnceLock<String>; 4] = [const { OnceLock::new() }; 4];
+    static FAST_SHADERS: [OnceLock<String>; 4] = [const { OnceLock::new() }; 4];
+
+    let idx = qtype_index(qtype);
+    let tag = qtype_tag(qtype);
+    let fast_pack = engine.features.shader_f16;
+    let wgsl = if fast_pack {
+        FAST_SHADERS[idx].get_or_init(|| dequantize_f16_wgsl(qtype, true))
+    } else {
+        PORTABLE_SHADERS[idx].get_or_init(|| dequantize_f16_wgsl(qtype, false))
+    };
+    let pipeline_name = if fast_pack {
+        format!("dequantize_f16_{tag}_fast")
+    } else {
+        format!("dequantize_f16_{tag}")
+    };
+
+    let grid = grid_for_threads(engine, total_threads)?;
+    let pipeline = engine.get_or_compile(&pipeline_name, "main", wgsl)?;
+
+    let trap = ErrorTrap::push(&engine.device);
+    let recorded = engine.stream.record(1, "quant (dequantize_f16)", |rec| {
+        let uniform = rec.uniform(&params_bytes([num_blocks_u32, 0, 0, 0]))?;
+        let bg = bind_group(engine, &pipeline, vec![span_q.binding(), out_binding, uniform]);
+        rec.dispatch(&pipeline, &bg, grid, req_q_bytes + req_out_bytes);
+        Ok(())
+    });
+    let trapped = trap.finish();
+    recorded.and(trapped)
+}
+
+/// Dequantizes a `QuantType` buffer (`Q4_0`, `Q8_0`, `Q4_K`, `Q6_K`) straight into packed `DType::F16` (`u32` pairs).
+pub fn run_dequantize_f16(
+    id_quant: TensorId,
+    id_out_f16: TensorId,
+    num_elements: u64,
+    quant_type: u32,
+) -> Hc4jResult<()> {
+    let qtype = QuantType::from_code(quant_type)?;
+    if id_quant == id_out_f16 {
+        return Err(Hc4jError::InvalidParam(
+            "dequantize_f16 output must not alias quantized input",
+        ));
+    }
+
+    let raw_q_bytes = qtype.byte_size_for_elements(num_elements)?;
+    if raw_q_bytes > u32::MAX as u64 {
+        return Err(Hc4jError::Unsupported(
+            "quantized tensor exceeds 4 GiB u32 byte offset limit",
+        ));
+    }
+    let req_q_bytes = align_up_4(raw_q_bytes)?;
+    let raw_out_bytes = num_elements
+        .checked_mul(2)
+        .ok_or(Hc4jError::InvalidParam("dequantize_f16 output bytes overflow u64"))?;
+    let req_out_bytes = align_up_4(raw_out_bytes)?;
+
+    let mgr = manager()?;
+    let engine = mgr.engine();
+
+    let resident = mgr.acquire_resident(&[id_quant, id_out_f16])?;
+    if resident.spans[0].size < req_q_bytes {
+        return Err(Hc4jError::InvalidParam(
+            "quantized input buffer smaller than required blocks",
+        ));
+    }
+    if resident.spans[1].size < req_out_bytes {
+        return Err(Hc4jError::InvalidParam(
+            "dequantize_f16 output buffer smaller than packed num_elements * 2",
+        ));
+    }
+
+    encode_dequantize_f16_resource(
+        engine,
+        &resident.spans[0],
+        resident.spans[1].binding(),
+        num_elements,
+        qtype,
+        req_q_bytes,
+        req_out_bytes,
+    )
+}
+
 /// Computes `C[M, N] = A[M, K] @ dequant(B_quant[N, K])^T` directly in `f32` registers.
-/// Uses subgroup Decode GEMV (`M == 1`) when supported, portable tree GEMV otherwise, and
-/// 16x16 tiled Prefill GEMM for `M > 1`.
+/// Uses multi-row subgroup Decode GEMV (`M == 1`) when supported, portable tree GEMV otherwise,
+/// and tiled Prefill GEMM for `M > 1`.
 pub fn run_matmul_f32_quant(
     id_a: TensorId,
     id_b_quant: TensorId,
@@ -126,7 +229,7 @@ pub fn run_matmul_f32_quant(
     k: u32,
     quant_type: u32,
 ) -> Hc4jResult<()> {
-    run_matmul_f32_quant_impl(id_a, id_b_quant, id_out, m, n, k, quant_type, false)
+    run_matmul_f32_quant_impl(id_a, id_b_quant, id_out, m, n, k, quant_type, false, None)
 }
 
 #[cfg(test)]
@@ -139,7 +242,33 @@ pub(crate) fn run_matmul_f32_quant_portable(
     k: u32,
     quant_type: u32,
 ) -> Hc4jResult<()> {
-    run_matmul_f32_quant_impl(id_a, id_b_quant, id_out, m, n, k, quant_type, true)
+    run_matmul_f32_quant_impl(id_a, id_b_quant, id_out, m, n, k, quant_type, true, None)
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_matmul_f32_quant_with_rows(
+    id_a: TensorId,
+    id_b_quant: TensorId,
+    id_out: TensorId,
+    m: u32,
+    n: u32,
+    k: u32,
+    quant_type: u32,
+    force_portable: bool,
+    force_n_rows: u32,
+) -> Hc4jResult<()> {
+    run_matmul_f32_quant_impl(
+        id_a,
+        id_b_quant,
+        id_out,
+        m,
+        n,
+        k,
+        quant_type,
+        force_portable,
+        Some(force_n_rows),
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -152,6 +281,7 @@ fn run_matmul_f32_quant_impl(
     k: u32,
     quant_type: u32,
     force_portable: bool,
+    force_n_rows: Option<u32>,
 ) -> Hc4jResult<()> {
     let qtype = QuantType::from_code(quant_type)?;
     if m == 0 || n == 0 || k == 0 {
@@ -205,42 +335,17 @@ fn run_matmul_f32_quant_impl(
         return Err(Hc4jError::InvalidParam("output matrix smaller than M * N"));
     }
 
-    static GEMV_PORTABLE: [OnceLock<String>; 4] = [
-        OnceLock::new(),
-        OnceLock::new(),
-        OnceLock::new(),
-        OnceLock::new(),
-    ];
-    static GEMV_SG32: [OnceLock<String>; 4] = [
-        OnceLock::new(),
-        OnceLock::new(),
-        OnceLock::new(),
-        OnceLock::new(),
-    ];
-    static GEMV_SG64: [OnceLock<String>; 4] = [
-        OnceLock::new(),
-        OnceLock::new(),
-        OnceLock::new(),
-        OnceLock::new(),
-    ];
-    static GEMV_SGH32: [OnceLock<String>; 4] = [
-        OnceLock::new(),
-        OnceLock::new(),
-        OnceLock::new(),
-        OnceLock::new(),
-    ];
-    static GEMV_SGH64: [OnceLock<String>; 4] = [
-        OnceLock::new(),
-        OnceLock::new(),
-        OnceLock::new(),
-        OnceLock::new(),
-    ];
-    static GEMM_TILED64: [OnceLock<String>; 4] = [
-        OnceLock::new(),
-        OnceLock::new(),
-        OnceLock::new(),
-        OnceLock::new(),
-    ];
+    static GEMV_PORTABLE: [[OnceLock<String>; 4]; 3] =
+        [const { [const { OnceLock::new() }; 4] }; 3];
+    static GEMV_SG32: [[OnceLock<String>; 4]; 3] =
+        [const { [const { OnceLock::new() }; 4] }; 3];
+    static GEMV_SG64: [[OnceLock<String>; 4]; 3] =
+        [const { [const { OnceLock::new() }; 4] }; 3];
+    static GEMV_SGH32: [[OnceLock<String>; 4]; 3] =
+        [const { [const { OnceLock::new() }; 4] }; 3];
+    static GEMV_SGH64: [[OnceLock<String>; 4]; 3] =
+        [const { [const { OnceLock::new() }; 4] }; 3];
+    static GEMM_TILED64: [OnceLock<String>; 4] = [const { OnceLock::new() }; 4];
 
     let idx = qtype_index(qtype);
     let tag = qtype_tag(qtype);
@@ -251,30 +356,111 @@ fn run_matmul_f32_quant_impl(
     };
 
     let (pipeline_name, wgsl, grid) = if m == 1 {
-        let rows_per_wg = sg_variant.map_or(8, |v| 256 / v.lanes_per_row());
+        let n_rows = match force_n_rows {
+            Some(1) => 1u32,
+            Some(2) => 2u32,
+            Some(_) => 4u32,
+            None => {
+                if n > 512 {
+                    4
+                } else if n > 128 {
+                    2
+                } else {
+                    1
+                }
+            }
+        };
+        let nr_idx = match n_rows {
+            1 => 0,
+            2 => 1,
+            _ => 2,
+        };
+        let warps_per_wg = if n_rows == 4 { 4u32 } else { 2u32 };
+        let rows_per_wg = warps_per_wg * n_rows;
         let n_wg = n.div_ceil(rows_per_wg);
         let (gx, gy) = grid_2d(n_wg, engine.limits.max_compute_workgroups_per_dimension);
         match sg_variant {
             Some(v) => {
                 let cache = match v {
-                    SubgroupVariant::FixedWave(64) => &GEMV_SG64[idx],
-                    SubgroupVariant::FixedWave(_) => &GEMV_SG32[idx],
-                    SubgroupVariant::HybridWave(64) => &GEMV_SGH64[idx],
-                    SubgroupVariant::HybridWave(_) => &GEMV_SGH32[idx],
+                    SubgroupVariant::FixedWave(64) => &GEMV_SG64[nr_idx][idx],
+                    SubgroupVariant::FixedWave(_) => &GEMV_SG32[nr_idx][idx],
+                    SubgroupVariant::HybridWave(64) => &GEMV_SGH64[nr_idx][idx],
+                    SubgroupVariant::HybridWave(_) => &GEMV_SGH32[nr_idx][idx],
                 };
-                let src = cache.get_or_init(|| gemv_quant_variant_wgsl(qtype, Some(v)));
+                let src = cache.get_or_init(|| gemv_quant_multirow_wgsl(qtype, Some(v), n_rows));
                 (
-                    format!("matmul_f32_{tag}_gemv_{}", v.tag()),
+                    format!("matmul_f32_{tag}_gemv_{}_r{n_rows}", v.tag()),
                     src.as_str(),
                     (gx, gy, 1),
                 )
             }
             None => {
-                let src = GEMV_PORTABLE[idx].get_or_init(|| gemv_quant_variant_wgsl(qtype, None));
-                (format!("matmul_f32_{tag}_gemv_u32"), src.as_str(), (gx, gy, 1))
+                let src = GEMV_PORTABLE[nr_idx][idx]
+                    .get_or_init(|| gemv_quant_multirow_wgsl(qtype, None, n_rows));
+                (
+                    format!("matmul_f32_{tag}_gemv_u32_r{n_rows}"),
+                    src.as_str(),
+                    (gx, gy, 1),
+                )
             }
         }
     } else {
+        if m >= 16
+            && let Some(raw_f16_bytes) = elems_b.checked_mul(2)
+            && let Ok(req_f16_bytes) = align_up_4(raw_f16_bytes)
+            && req_f16_bytes <= engine.limits.max_storage_buffer_binding_size
+            && req_f16_bytes <= engine.limits.max_buffer_size
+            && let Ok(scratch) = engine.acquire_quant_f16_scratch(req_f16_bytes)
+        {
+            let scratch_size = std::num::NonZeroU64::new(req_f16_bytes);
+            let b_res_deq = wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                buffer: &scratch,
+                offset: 0,
+                size: scratch_size,
+            });
+            let b_res_mm = wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                buffer: &scratch,
+                offset: 0,
+                size: scratch_size,
+            });
+            struct StreamBatch<'a> {
+                stream: &'a crate::engine::stream::CommandStream,
+                ended: bool,
+            }
+            impl Drop for StreamBatch<'_> {
+                fn drop(&mut self) {
+                    if !self.ended {
+                        let _ = self.stream.end_batch();
+                    }
+                }
+            }
+            engine.stream.begin_batch();
+            let mut batch = StreamBatch { stream: &engine.stream, ended: false };
+            encode_dequantize_f16_resource(
+                engine,
+                &resident.spans[1],
+                b_res_deq,
+                elems_b,
+                qtype,
+                req_b_bytes,
+                req_f16_bytes,
+            )?;
+            encode_matmul_f32_f16_resource(
+                engine,
+                &resident.spans[0],
+                b_res_mm,
+                &resident.spans[2],
+                req_a_bytes,
+                req_f16_bytes,
+                req_out_bytes,
+                m,
+                n,
+                k,
+                FLAG_TRANS_B,
+            )?;
+            batch.ended = true;
+            return engine.stream.end_batch();
+        }
         let src = GEMM_TILED64[idx].get_or_init(|| gemm_tiled64_quant_wgsl(qtype));
         let grid = tiled_grid(engine, n.div_ceil(64), m.div_ceil(64))?;
         (format!("matmul_f32_{tag}_tiled64"), src.as_str(), grid)

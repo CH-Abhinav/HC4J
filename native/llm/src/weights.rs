@@ -97,6 +97,8 @@ impl WeightMatrix {
 pub struct LayerWeights {
     pub attn_norm: Tensor,
     pub post_attn_norm: Option<Tensor>,
+    pub qkv_proj: Option<WeightMatrix>,
+    pub qkv_bias: Option<Tensor>,
     pub q_proj: WeightMatrix,
     pub k_proj: WeightMatrix,
     pub v_proj: WeightMatrix,
@@ -109,18 +111,134 @@ pub struct LayerWeights {
     pub k_norm: Option<Tensor>,
     pub ffn_norm: Tensor,
     pub post_ffn_norm: Option<Tensor>,
+    pub gate_up_proj: Option<WeightMatrix>,
     pub gate_proj: WeightMatrix,
     pub up_proj: WeightMatrix,
     pub down_proj: WeightMatrix,
 }
 
+fn try_concat_weights(mats: &[&WeightMatrix]) -> Hc4jResult<Option<WeightMatrix>> {
+    if mats.len() < 2 {
+        return Ok(None);
+    }
+    let cols = mats[0].shape().get(1).copied().unwrap_or(0);
+    if cols == 0 || mats.iter().any(|m| m.shape().len() != 2 || m.shape()[1] != cols) {
+        return Ok(None);
+    }
+    let sum_rows: usize = mats.iter().map(|m| m.shape()[0]).sum();
+    let total_bytes: u64 = mats.iter().map(|m| m.byte_size()).sum();
+    if total_bytes > u32::MAX as u64 {
+        return Ok(None);
+    }
+
+    match mats[0] {
+        WeightMatrix::Quant(q0) => {
+            let qt = q0.quant_type();
+            if !mats
+                .iter()
+                .all(|m| matches!(m, WeightMatrix::Quant(q) if q.quant_type() == qt))
+            {
+                return Ok(None);
+            }
+            let mut merged = Vec::with_capacity(total_bytes as usize);
+            for m in mats {
+                let WeightMatrix::Quant(q) = m else { unreachable!() };
+                merged.extend_from_slice(&q.raw_bytes()?);
+            }
+            Ok(Some(WeightMatrix::Quant(QuantizedTensor::from_bytes(
+                &merged,
+                qt,
+                &[sum_rows, cols],
+            )?)))
+        }
+        WeightMatrix::F16(_) => {
+            if !cols.is_multiple_of(2)
+                || !mats.iter().all(|m| matches!(m, WeightMatrix::F16(_)))
+            {
+                return Ok(None);
+            }
+            let mut merged_u16 = Vec::with_capacity(sum_rows * cols);
+            for m in mats {
+                let WeightMatrix::F16(t) = m else { unreachable!() };
+                let raw = t.raw_bytes()?;
+                for pair in raw.as_chunks::<2>().0 {
+                    merged_u16.push(u16::from_le_bytes(*pair));
+                }
+            }
+            Ok(Some(WeightMatrix::F16(Tensor::from_slice_f16_bits(
+                &merged_u16,
+                &[sum_rows, cols],
+            )?)))
+        }
+        WeightMatrix::F32(_) => {
+            if !mats.iter().all(|m| matches!(m, WeightMatrix::F32(_))) {
+                return Ok(None);
+            }
+            let mut merged_f32 = Vec::with_capacity(sum_rows * cols);
+            for m in mats {
+                let WeightMatrix::F32(t) = m else { unreachable!() };
+                merged_f32.extend_from_slice(&t.to_f32_vec()?);
+            }
+            Ok(Some(WeightMatrix::F32(Tensor::from_f32(
+                &merged_f32,
+                &[sum_rows, cols],
+            )?)))
+        }
+        WeightMatrix::ShardedOffload { .. } => Ok(None),
+    }
+}
+
 impl LayerWeights {
+    /// Concatenates compatible `[W_q; W_k; W_v]` (`qkv_proj`) and `[W_gate; W_up]` (`gate_up_proj`)
+    /// at load time and releases the separate copies immediately so single-GPU VRAM stays 1x.
+    pub fn try_merge_projections(&mut self) -> Hc4jResult<()> {
+        if self.qkv_proj.is_none() {
+            let bias_compat = matches!(
+                (&self.q_bias, &self.k_bias, &self.v_bias),
+                (None, None, None) | (Some(_), Some(_), Some(_))
+            );
+            if bias_compat
+                && let Ok(Some(merged_qkv)) = try_concat_weights(&[&self.q_proj, &self.k_proj, &self.v_proj])
+            {
+                if let (Some(qb), Some(kb), Some(vb)) = (&self.q_bias, &self.k_bias, &self.v_bias) {
+                    let mut cat_bias = qb.to_f32_vec()?;
+                    cat_bias.extend_from_slice(&kb.to_f32_vec()?);
+                    cat_bias.extend_from_slice(&vb.to_f32_vec()?);
+                    let total_cols = cat_bias.len();
+                    self.qkv_bias = Some(Tensor::from_f32(&cat_bias, &[total_cols])?);
+                    self.q_bias = None;
+                    self.k_bias = None;
+                    self.v_bias = None;
+                }
+                let q_shape = self.q_proj.shape().to_vec();
+                let k_shape = self.k_proj.shape().to_vec();
+                let v_shape = self.v_proj.shape().to_vec();
+                self.q_proj = WeightMatrix::ShardedOffload { shape: q_shape };
+                self.k_proj = WeightMatrix::ShardedOffload { shape: k_shape };
+                self.v_proj = WeightMatrix::ShardedOffload { shape: v_shape };
+                self.qkv_proj = Some(merged_qkv);
+            }
+        }
+
+        if self.gate_up_proj.is_none()
+            && let Ok(Some(merged_gu)) = try_concat_weights(&[&self.gate_proj, &self.up_proj])
+        {
+            let g_shape = self.gate_proj.shape().to_vec();
+            let u_shape = self.up_proj.shape().to_vec();
+            self.gate_proj = WeightMatrix::ShardedOffload { shape: g_shape };
+            self.up_proj = WeightMatrix::ShardedOffload { shape: u_shape };
+            self.gate_up_proj = Some(merged_gu);
+        }
+        Ok(())
+    }
+
     /// Replaces single-GPU `gate_proj`, `up_proj`, and `down_proj` weights with
     /// lightweight shape placeholders once they have been sharded onto TP rank buffers.
     pub fn release_mlp_single_gpu(&mut self) {
         let g_shape = self.gate_proj.shape().to_vec();
         let u_shape = self.up_proj.shape().to_vec();
         let d_shape = self.down_proj.shape().to_vec();
+        self.gate_up_proj = None;
         self.gate_proj = WeightMatrix::ShardedOffload { shape: g_shape };
         self.up_proj = WeightMatrix::ShardedOffload { shape: u_shape };
         self.down_proj = WeightMatrix::ShardedOffload { shape: d_shape };
@@ -149,10 +267,12 @@ impl ModelWeights {
             total += lm.byte_size();
         }
         for l in &self.layers {
-            total += l.q_proj.byte_size()
+            total += l.qkv_proj.as_ref().map_or(0, WeightMatrix::byte_size)
+                + l.q_proj.byte_size()
                 + l.k_proj.byte_size()
                 + l.v_proj.byte_size()
                 + l.o_proj.byte_size()
+                + l.gate_up_proj.as_ref().map_or(0, WeightMatrix::byte_size)
                 + l.gate_proj.byte_size()
                 + l.up_proj.byte_size()
                 + l.down_proj.byte_size();
@@ -202,12 +322,14 @@ impl ModelWeights {
 
         let mut layers = Vec::with_capacity(config.num_hidden_layers);
         for l in 0..config.num_hidden_layers {
-            layers.push(LayerWeights {
+            let mut lw = LayerWeights {
                 attn_norm: gguf.load_f32_tensor(&format!("blk.{l}.attn_norm.weight"))?,
                 post_attn_norm: match load_opt_f32(&format!("blk.{l}.post_attention_norm.weight"))? {
                     Some(t) => Some(t),
                     None => load_opt_f32(&format!("blk.{l}.post_attn_norm.weight"))?,
                 },
+                qkv_proj: None,
+                qkv_bias: None,
                 q_proj: load_matrix(&format!("blk.{l}.attn_q.weight"))?,
                 k_proj: load_matrix(&format!("blk.{l}.attn_k.weight"))?,
                 v_proj: load_matrix(&format!("blk.{l}.attn_v.weight"))?,
@@ -223,10 +345,13 @@ impl ModelWeights {
                     Some(t) => Some(t),
                     None => load_opt_f32(&format!("blk.{l}.post_ffn_norm.weight"))?,
                 },
+                gate_up_proj: None,
                 gate_proj: load_matrix(&format!("blk.{l}.ffn_gate.weight"))?,
                 up_proj: load_matrix(&format!("blk.{l}.ffn_up.weight"))?,
                 down_proj: load_matrix(&format!("blk.{l}.ffn_down.weight"))?,
-            });
+            };
+            lw.try_merge_projections()?;
+            layers.push(lw);
         }
 
         Ok(Self {
@@ -308,9 +433,11 @@ impl ModelWeights {
                 )
             };
 
-            layers.push(LayerWeights {
+            let mut lw = LayerWeights {
                 attn_norm,
                 post_attn_norm,
+                qkv_proj: None,
+                qkv_bias: None,
                 q_proj: load_matrix(&format!("{p}.self_attn.q_proj.weight"))?,
                 k_proj: load_matrix(&format!("{p}.self_attn.k_proj.weight"))?,
                 v_proj: load_matrix(&format!("{p}.self_attn.v_proj.weight"))?,
@@ -323,10 +450,13 @@ impl ModelWeights {
                 k_norm: load_opt_norm(&format!("{p}.self_attn.k_norm.weight"))?,
                 ffn_norm,
                 post_ffn_norm,
+                gate_up_proj: None,
                 gate_proj: load_matrix(&format!("{p}.mlp.gate_proj.weight"))?,
                 up_proj: load_matrix(&format!("{p}.mlp.up_proj.weight"))?,
                 down_proj: load_matrix(&format!("{p}.mlp.down_proj.weight"))?,
-            });
+            };
+            lw.try_merge_projections()?;
+            layers.push(lw);
         }
 
         Ok(Self {

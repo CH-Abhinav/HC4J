@@ -103,6 +103,7 @@ pub struct GpuEngine {
     pub adapter_info: wgpu::AdapterInfo,
     pub features: EngineFeatures,
     pub pipelines: Mutex<HashMap<String, wgpu::ComputePipeline>>,
+    pub quant_f16_scratch: Mutex<Option<wgpu::Buffer>>,
     pub stream: CommandStream,
 }
 
@@ -198,6 +199,7 @@ async fn init_engine() -> Result<GpuEngine, String> {
         adapter_info: info,
         features,
         pipelines: Mutex::new(HashMap::new()),
+        quant_f16_scratch: Mutex::new(None),
     })
 }
 
@@ -245,6 +247,32 @@ impl GpuEngine {
 
         let mut cache = lock_or_recover(&self.pipelines);
         Ok(cache.entry(key).or_insert(pipeline).clone())
+    }
+
+    /// Returns a reusable storage buffer of at least `min_bytes`, growing it lazily
+    /// without per-layer driver allocations during quantized prefill.
+    pub fn acquire_quant_f16_scratch(&self, min_bytes: u64) -> Hc4jResult<wgpu::Buffer> {
+        let req = ((min_bytes.max(4) + 3) & !3).max(4);
+        if req > self.limits.max_storage_buffer_binding_size || req > self.limits.max_buffer_size {
+            return Err(Hc4jError::Unsupported("quant f16 scratch exceeds device buffer limits"));
+        }
+        let mut guard = lock_or_recover(&self.quant_f16_scratch);
+        if let Some(ref buf) = *guard
+            && buf.size() >= req
+        {
+            return Ok(buf.clone());
+        }
+        let target = req.min(self.limits.max_storage_buffer_binding_size);
+        let trap = ErrorTrap::push(&self.device);
+        let buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("HC4J Quant F16 Scratch"),
+            size: target,
+            usage: wgpu::BufferUsages::STORAGE,
+            mapped_at_creation: false,
+        });
+        trap.finish().map_err(|_| Hc4jError::OutOfMemory)?;
+        *guard = Some(buf.clone());
+        Ok(buf)
     }
 
     /// Blocks until `submission` has finished on the GPU and its map

@@ -401,6 +401,159 @@ pub fn run_row_op(
     recorded.and(trapped)
 }
 
+/// Generates the portable (`Capabilities::empty()`) fused Residual Add + RMSNorm WGSL shader:
+/// updates `X[i] = X[i] + RESIDUAL[i]` in-place and writes `OUT[i] = rms_norm(X_updated)[i] * (WEIGHT[w])`.
+pub fn residual_rms_norm_wgsl(affine: bool) -> String {
+    let wg = WORKGROUP_SIZE;
+    let half = WORKGROUP_SIZE / 2;
+    if affine {
+        format!(
+            "struct Params {{\n    params: vec4<u32>,\n}}\n\n\
+@group(0) @binding(0) var<storage, read_write> X: array<f32>;\n\
+@group(0) @binding(1) var<storage, read_write> RESIDUAL: array<f32>;\n\
+@group(0) @binding(2) var<storage, read_write> WEIGHT: array<f32>;\n\
+@group(0) @binding(3) var<storage, read_write> OUT: array<f32>;\n\
+@group(0) @binding(4) var<uniform> p: Params;\n\n\
+var<workgroup> ssq: array<f32, {wg}u>;\n\n\
+@compute @workgroup_size({wg})\n\
+fn main(\n    @builtin(local_invocation_id) lid: vec3<u32>,\n    @builtin(workgroup_id) wid: vec3<u32>,\n    @builtin(num_workgroups) nwg: vec3<u32>,\n) {{\n    \
+    let row = wid.x + wid.y * nwg.x;\n    \
+    if (row >= p.params.x) {{ return; }}\n    \
+    let cols = p.params.y;\n    \
+    let base = row * cols;\n    \
+    let eps = bitcast<f32>(p.params.z);\n\n    \
+    var acc = 0.0;\n    \
+    var c = lid.x;\n    \
+    while (c < cols) {{\n        \
+        let idx = base + c;\n        \
+        let v = X[idx] + RESIDUAL[idx];\n        \
+        X[idx] = v;\n        \
+        acc = acc + v * v;\n        \
+        c = c + {wg}u;\n    \
+    }}\n    \
+    ssq[lid.x] = acc;\n    \
+    workgroupBarrier();\n\n    \
+    for (var st = {half}u; st > 0u; st = st >> 1u) {{\n        \
+        if (lid.x < st) {{\n            \
+            ssq[lid.x] = ssq[lid.x] + ssq[lid.x + st];\n        \
+        }}\n        \
+        workgroupBarrier();\n    \
+    }}\n\n    \
+    let inv_rms = 1.0 / sqrt(ssq[0] / f32(cols) + eps);\n    \
+    var w = lid.x;\n    \
+    while (w < cols) {{\n        \
+        let idx = base + w;\n        \
+        OUT[idx] = X[idx] * inv_rms * WEIGHT[w];\n        \
+        w = w + {wg}u;\n    \
+    }}\n\
+}}\n"
+        )
+    } else {
+        format!(
+            "struct Params {{\n    params: vec4<u32>,\n}}\n\n\
+@group(0) @binding(0) var<storage, read_write> X: array<f32>;\n\
+@group(0) @binding(1) var<storage, read_write> RESIDUAL: array<f32>;\n\
+@group(0) @binding(2) var<storage, read_write> OUT: array<f32>;\n\
+@group(0) @binding(3) var<uniform> p: Params;\n\n\
+var<workgroup> ssq: array<f32, {wg}u>;\n\n\
+@compute @workgroup_size({wg})\n\
+fn main(\n    @builtin(local_invocation_id) lid: vec3<u32>,\n    @builtin(workgroup_id) wid: vec3<u32>,\n    @builtin(num_workgroups) nwg: vec3<u32>,\n) {{\n    \
+    let row = wid.x + wid.y * nwg.x;\n    \
+    if (row >= p.params.x) {{ return; }}\n    \
+    let cols = p.params.y;\n    \
+    let base = row * cols;\n    \
+    let eps = bitcast<f32>(p.params.z);\n\n    \
+    var acc = 0.0;\n    \
+    var c = lid.x;\n    \
+    while (c < cols) {{\n        \
+        let idx = base + c;\n        \
+        let v = X[idx] + RESIDUAL[idx];\n        \
+        X[idx] = v;\n        \
+        acc = acc + v * v;\n        \
+        c = c + {wg}u;\n    \
+    }}\n    \
+    ssq[lid.x] = acc;\n    \
+    workgroupBarrier();\n\n    \
+    for (var st = {half}u; st > 0u; st = st >> 1u) {{\n        \
+        if (lid.x < st) {{\n            \
+            ssq[lid.x] = ssq[lid.x] + ssq[lid.x + st];\n        \
+        }}\n        \
+        workgroupBarrier();\n    \
+    }}\n\n    \
+    let inv_rms = 1.0 / sqrt(ssq[0] / f32(cols) + eps);\n    \
+    var w = lid.x;\n    \
+    while (w < cols) {{\n        \
+        let idx = base + w;\n        \
+        OUT[idx] = X[idx] * inv_rms;\n        \
+        w = w + {wg}u;\n    \
+    }}\n\
+}}\n"
+        )
+    }
+}
+
+/// Fused Residual Add + RMSNorm: updates `X[i] = X[i] + RESIDUAL[i]` in-place and
+/// writes `OUT[i] = rms_norm(X_updated)[i] * (WEIGHT[col])`. Pass `id_weight == 0` for non-affine.
+pub fn run_residual_rms_norm_f32(
+    id_x: TensorId,
+    id_residual: TensorId,
+    id_weight: TensorId,
+    id_out: TensorId,
+    rows: u32,
+    cols: u32,
+    eps_bits: u32,
+) -> Hc4jResult<()> {
+    let elems = row_dims(rows, cols)?;
+    if id_x == id_residual || id_out == id_x || id_out == id_residual {
+        return Err(Hc4jError::InvalidParam(
+            "residual_rms_norm requires distinct X, RESIDUAL, and OUT buffers",
+        ));
+    }
+    if id_weight != 0 && (id_weight == id_x || id_weight == id_out) {
+        return Err(Hc4jError::InvalidParam(
+            "residual_rms_norm weight must not alias X or OUT",
+        ));
+    }
+
+    let mgr = manager()?;
+    let engine = mgr.engine();
+    within_binding(engine, elems)?;
+    check_elements(id_x, elems, "X size does not match (rows, cols)")?;
+    check_elements(id_residual, elems, "RESIDUAL size does not match (rows, cols)")?;
+    check_elements(id_out, elems, "OUT size does not match (rows, cols)")?;
+    if id_weight != 0 {
+        check_elements(id_weight, u64::from(cols), "WEIGHT length must equal cols")?;
+    }
+
+    let (name, wgsl, operands) = if id_weight != 0 {
+        (
+            "nn_residual_rms_norm_affine",
+            residual_rms_norm_wgsl(true),
+            vec![id_x, id_residual, id_weight, id_out],
+        )
+    } else {
+        (
+            "nn_residual_rms_norm_plain",
+            residual_rms_norm_wgsl(false),
+            vec![id_x, id_residual, id_out],
+        )
+    };
+    let resident = mgr.acquire_resident(&operands)?;
+    let pipeline = engine.get_or_compile(name, "main", &wgsl)?;
+    let grid = row_grid(engine, rows)?;
+
+    let trap = ErrorTrap::push(&engine.device);
+    let recorded = engine.stream.record(1, "nn (residual_rms_norm)", |rec| {
+        let uniform = rec.uniform(&uniform_bytes([rows, cols, eps_bits, 0]))?;
+        let spans: Vec<&_> = resident.spans.iter().collect();
+        let bg = row_bind_group(engine, &pipeline, &spans, uniform);
+        rec.dispatch(&pipeline, &bg, grid, elems * 16);
+        Ok(())
+    });
+    let trapped = trap.finish();
+    recorded.and(trapped)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
